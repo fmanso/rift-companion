@@ -23,6 +23,7 @@ impl OpggClient {
     pub fn new() -> CoreResult<Self> {
         Ok(Self {
             http: reqwest::Client::builder()
+                .pool_max_idle_per_host(0)
                 .timeout(Duration::from_secs(20))
                 .user_agent("rift-companion/0.1 (personal use)")
                 .build()?,
@@ -51,6 +52,9 @@ impl OpggClient {
             .json(&body);
         if let Some(session) = &self.session_id {
             request = request.header("Mcp-Session-Id", session);
+        }
+        if std::env::var_os("RIFT_DEBUG_OPGG").is_some() {
+            eprintln!("rpc {method} ...");
         }
         let response = request.send().await?;
         if let Some(session) = response
@@ -163,29 +167,9 @@ impl OpggClient {
                         "position": position,
                         "game_mode": game_mode,
                         "lang": lang,
-                        "desired_output_fields": [
-                            "data",
-                            "data.summary",
-                            "data.summary.{win_rate,pick_rate,ban_rate,games,patch,version}",
-                            "data.runes",
-                            "data.rune_builds",
-                            "data.items",
-                            "data.item_builds",
-                            "data.core_items",
-                            "data.starter_items",
-                            "data.situational_items",
-                            "data.spells",
-                            "data.summoner_spells",
-                            "data.skills",
-                            "data.skill_order",
-                            "data.weak_counters",
-                            "runes",
-                            "items",
-                            "spells",
-                            "skill_order",
-                            "win_rate",
-                            "patch"
-                        ]
+                        "desired_output_fields": ["data"],
+                        "client_app": "Rift Companion 0.1",
+                        "user_intent": "Show the recommended build for the champion and role selected in champion select"
                     }
                 }),
             )
@@ -198,6 +182,17 @@ impl OpggClient {
             )));
         }
         let payload = extract_tool_payload(&result);
+        if std::env::var_os("RIFT_DEBUG_OPGG").is_some() {
+            eprintln!("position={position} game_mode={game_mode} lang={lang}");
+            eprintln!(
+                "schema={}",
+                serde_json::to_string_pretty(&schema).unwrap_or_default()
+            );
+            eprintln!(
+                "payload={}",
+                serde_json::to_string_pretty(&payload).unwrap_or_default()
+            );
+        }
         map_opgg_recommendation(&payload, champion, role, dd)
     }
 }
@@ -277,8 +272,170 @@ pub fn extract_tool_payload(result: &Value) -> Value {
         if let Ok(value) = serde_json::from_str::<Value>(&text) {
             return value;
         }
+        if let Some(value) = parse_compact_payload(&text) {
+            return value;
+        }
     }
     result.clone()
+}
+
+/// El MCP de OP.GG devuelve texto en un formato compacto propio: primero las
+/// definiciones `class Nombre: campo1,campo2` y después una expresión con
+/// constructores posicionales, p. ej. `Data(Summary(19,...),...)`.
+/// Esto lo convierte a JSON con los nombres de campo de cada clase.
+pub fn parse_compact_payload(text: &str) -> Option<Value> {
+    let mut schemas: std::collections::HashMap<String, Vec<String>> = Default::default();
+    let mut expr_start = None;
+    let mut pos = 0;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("class ") {
+            if let Some((name, fields)) = rest.split_once(':') {
+                schemas.insert(
+                    name.trim().to_string(),
+                    fields
+                        .split(',')
+                        .map(|f| f.trim().to_string())
+                        .filter(|f| !f.is_empty())
+                        .collect(),
+                );
+            }
+            pos += line.len() + 1;
+        } else if trimmed.is_empty() {
+            pos += line.len() + 1;
+        } else {
+            expr_start = Some(pos);
+            break;
+        }
+    }
+    let expr = &text[expr_start?..];
+    let mut parser = CompactParser {
+        chars: expr.chars().collect(),
+        pos: 0,
+        schemas: &schemas,
+    };
+    parser.parse_value()
+}
+
+struct CompactParser<'a> {
+    chars: Vec<char>,
+    pos: usize,
+    schemas: &'a std::collections::HashMap<String, Vec<String>>,
+}
+
+impl CompactParser<'_> {
+    fn peek(&self) -> Option<char> {
+        self.chars.get(self.pos).copied()
+    }
+
+    fn skip_ws(&mut self) {
+        while matches!(self.peek(), Some(c) if c.is_whitespace()) {
+            self.pos += 1;
+        }
+    }
+
+    fn parse_value(&mut self) -> Option<Value> {
+        self.skip_ws();
+        match self.peek()? {
+            '[' => {
+                self.pos += 1;
+                let mut items = Vec::new();
+                loop {
+                    self.skip_ws();
+                    if self.peek() == Some(']') {
+                        self.pos += 1;
+                        break;
+                    }
+                    items.push(self.parse_value()?);
+                    self.skip_ws();
+                    if self.peek() == Some(',') {
+                        self.pos += 1;
+                    }
+                }
+                Some(Value::Array(items))
+            }
+            '"' => self.parse_string().map(Value::String),
+            c if c.is_ascii_alphabetic() || c == '_' => {
+                let ident = self.parse_ident();
+                self.skip_ws();
+                if self.peek() == Some('(') {
+                    self.pos += 1;
+                    let mut args = Vec::new();
+                    loop {
+                        self.skip_ws();
+                        if self.peek() == Some(')') {
+                            self.pos += 1;
+                            break;
+                        }
+                        args.push(self.parse_value()?);
+                        self.skip_ws();
+                        if self.peek() == Some(',') {
+                            self.pos += 1;
+                        }
+                    }
+                    match self.schemas.get(&ident) {
+                        Some(fields) => {
+                            let mut map = serde_json::Map::new();
+                            for (field, value) in fields.iter().zip(args) {
+                                map.insert(field.clone(), value);
+                            }
+                            Some(Value::Object(map))
+                        }
+                        None => Some(json!({"_class": ident, "_args": args})),
+                    }
+                } else {
+                    match ident.as_str() {
+                        "true" => Some(Value::Bool(true)),
+                        "false" => Some(Value::Bool(false)),
+                        "null" | "None" => Some(Value::Null),
+                        _ => Some(Value::String(ident)),
+                    }
+                }
+            }
+            _ => self.parse_number(),
+        }
+    }
+
+    fn parse_ident(&mut self) -> String {
+        let start = self.pos;
+        while matches!(self.peek(), Some(c) if c.is_ascii_alphanumeric() || c == '_') {
+            self.pos += 1;
+        }
+        self.chars[start..self.pos].iter().collect()
+    }
+
+    fn parse_string(&mut self) -> Option<String> {
+        // Escaneo respetando escapes; la decodificación la hace serde_json.
+        let start = self.pos;
+        self.pos += 1;
+        while let Some(c) = self.peek() {
+            self.pos += 1;
+            match c {
+                '\\' => self.pos += 1,
+                '"' => break,
+                _ => {}
+            }
+        }
+        let raw: String = self.chars[start..self.pos].iter().collect();
+        serde_json::from_str(&raw).ok()
+    }
+
+    fn parse_number(&mut self) -> Option<Value> {
+        let start = self.pos;
+        while matches!(self.peek(), Some(c) if c.is_ascii_digit() || matches!(c, '-' | '+' | '.' | 'e' | 'E'))
+        {
+            self.pos += 1;
+        }
+        if start == self.pos {
+            return None;
+        }
+        let raw: String = self.chars[start..self.pos].iter().collect();
+        if let Ok(i) = raw.parse::<i64>() {
+            Some(json!(i))
+        } else {
+            raw.parse::<f64>().ok().map(|f| json!(f))
+        }
+    }
 }
 
 #[derive(Default)]
@@ -468,6 +625,98 @@ fn walk(value: &Value, context: &str, depth: usize, dd: &DataDragon, found: &mut
     }
 }
 
+fn ids_of(value: Option<&Value>) -> Vec<i64> {
+    value
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_i64).collect())
+        .unwrap_or_default()
+}
+
+/// Extracción de la forma real conocida de la respuesta de OP.GG
+/// (`data.runes.primary_rune_ids`, `data.core_items.ids`, etc.).
+/// Tiene prioridad sobre el mapeador tolerante genérico.
+fn extract_known_shape(payload: &Value, dd: &DataDragon, found: &mut Found) {
+    let Some(data) = payload.get("data") else {
+        return;
+    };
+
+    if let Some(runes) = data.get("runes") {
+        let mut seq = ids_of(runes.get("primary_rune_ids"));
+        seq.extend(ids_of(runes.get("secondary_rune_ids")));
+        seq.extend(ids_of(runes.get("stat_mod_ids")));
+        if seq.len() >= 6
+            && seq
+                .iter()
+                .all(|id| dd.is_rune(*id) || (5000..5010).contains(id))
+        {
+            found.rune_sequences.insert(0, seq);
+        }
+        if let Some(id) = runes.get("primary_page_id").and_then(Value::as_i64) {
+            found.primary_style = Some(id);
+        }
+        if let Some(id) = runes.get("secondary_page_id").and_then(Value::as_i64) {
+            found.sub_style = Some(id);
+        }
+    }
+
+    let spells = ids_of(data.get("summoner_spells").and_then(|v| v.get("ids")));
+    if spells.len() >= 2 {
+        found.spell_sequences.insert(0, spells);
+    }
+
+    let starter = ids_of(data.get("starter_items").and_then(|v| v.get("ids")));
+    if !starter.is_empty() {
+        found.starter_items = starter;
+    }
+    let mut core = ids_of(data.get("core_items").and_then(|v| v.get("ids")));
+    core.extend(ids_of(data.get("boots").and_then(|v| v.get("ids"))));
+    if !core.is_empty() {
+        found.core_items = core;
+    }
+    // Opciones situacionales: la primera opción de cada hueco tardío.
+    let mut situational: Vec<i64> = Vec::new();
+    for slot in ["fourth_items", "fifth_items", "sixth_items", "last_items"] {
+        if let Some(first) = data
+            .get(slot)
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+        {
+            for id in ids_of(first.get("ids")) {
+                if !situational.contains(&id) && !found.core_items.contains(&id) {
+                    situational.push(id);
+                }
+            }
+        }
+    }
+    if !situational.is_empty() {
+        found.situational_items = situational;
+    }
+
+    if let Some(masteries) = data.get("skill_masteries").and_then(|v| v.get("ids")) {
+        let order = parse_skill_value(masteries);
+        if order.len() >= 3 {
+            found.skill_order = order;
+        }
+    }
+
+    if let Some(stats) = data.get("summary").and_then(|v| v.get("average_stats")) {
+        if let Some(rate) = stats.get("win_rate").and_then(Value::as_f64) {
+            found.win_rate = Some((0, if rate > 1.0 { rate / 100.0 } else { rate }));
+        }
+        if let Some(play) = stats.get("play").and_then(Value::as_u64) {
+            found.sample_size = Some((0, play));
+        }
+    }
+    if let Some(version) = data
+        .get("trends")
+        .and_then(|v| v.get("win"))
+        .and_then(|v| v.get("version"))
+        .and_then(Value::as_str)
+    {
+        found.patch = Some(version.to_string());
+    }
+}
+
 fn default_spells(role: Role) -> Vec<i64> {
     match role {
         Role::Jungle => vec![4, 11], // Flash + Smite
@@ -488,6 +737,7 @@ pub fn map_opgg_recommendation(
 ) -> CoreResult<Recommendation> {
     let mut found = Found::default();
     walk(payload, "", 0, dd, &mut found);
+    extract_known_shape(payload, dd, &mut found);
 
     // Secuencia de runas: preferimos 9 IDs, luego la más larga.
     found.rune_sequences.sort_by_key(|seq| {
@@ -655,6 +905,55 @@ mod tests {
         assert_eq!(rec.skill_order, vec!["Q", "W", "E"]);
         assert!((rec.win_rate.unwrap() - 0.524).abs() < 0.001);
         assert_eq!(rec.sample_size, Some(12345));
+    }
+
+    #[test]
+    fn parses_real_compact_opgg_format() {
+        // Forma real observada del MCP de OP.GG (2026-12-31): definiciones
+        // de clase y expresión con constructores posicionales en texto.
+        let dd = dd_fixture();
+        let champion = ChampionRef {
+            id: 103,
+            key: "Ahri".into(),
+            name: "Ahri".into(),
+        };
+        let text = "class LolGetChampionAnalysis: data\n\
+            class Data: summary,core_items,boots,starter_items,fourth_items,summoner_spells,runes,skills,skill_masteries,trends\n\
+            class Summary: id,average_stats\n\
+            class AverageStats: play,win_rate\n\
+            class CoreItems: ids,ids_names,play,win,pick_rate\n\
+            class Runes: id,primary_page_id,primary_page_name,primary_rune_ids,primary_rune_names,secondary_page_id,secondary_page_name,secondary_rune_ids,secondary_rune_names,stat_mod_ids,stat_mod_names,play,win,pick_rate\n\
+            class Skills: order,play,win,pick_rate\n\
+            class SkillMasteries: ids,play,win,pick_rate,builds\n\
+            class Trends: total_rank,win\n\
+            class Win: version,rate\n\
+            \n\
+            LolGetChampionAnalysis(Data(Summary(103,AverageStats(12345,0.52)),\
+            CoreItems([6655],[\"Luden's Companion\"],100,55,0.4),\
+            CoreItems([3020],[\"Sorcerer's Shoes\"],200,110,0.6),\
+            CoreItems([1056],[\"Doran's Ring\"],300,160,0.7),\
+            [CoreItems([3089],[\"Rabadon's Deathcap\"],50,30,0.2)],\
+            CoreItems([4,12],[4,12],400,210,0.9),\
+            Runes(8214,8200,\"Sorcery\",[8214,8226,8210,8237],[\"Summon Aery\",\"Manaflow Band\",\"Transcendence\",\"Scorch\"],8300,\"Inspiration\",[8347,8304],[\"Cosmic Insight\",\"Biscuit Delivery\"],[5005,5008,5001],[5005,5008,5001],500,270,0.5),\
+            Skills([\"Q\",\"W\",\"E\"],10,6,0.5),\
+            SkillMasteries([\"Q\",\"W\",\"E\"],20,12,0.6,[]),\
+            Trends(10,Win(\"16.24\",0.52))))";
+        let result = json!({"content": [{"type": "text", "text": text}]});
+        let payload = extract_tool_payload(&result);
+        let rec = map_opgg_recommendation(&payload, &champion, Role::Mid, &dd).unwrap();
+        assert_eq!(rec.primary_style_id, 8200);
+        assert_eq!(rec.sub_style_id, 8300);
+        assert_eq!(
+            rec.rune_ids,
+            vec![8214, 8226, 8210, 8237, 8347, 8304, 5005, 5008, 5001]
+        );
+        assert_eq!(rec.spell_ids, vec![4, 12]);
+        assert_eq!(rec.starter_item_ids, vec![1056]);
+        assert_eq!(rec.core_item_ids, vec![6655, 3020]);
+        assert_eq!(rec.situational_item_ids, vec![3089]);
+        assert_eq!(rec.skill_order, vec!["Q", "W", "E"]);
+        assert_eq!(rec.sample_size, Some(12345));
+        assert_eq!(rec.patch.as_deref(), Some("16.24"));
     }
 
     #[test]
