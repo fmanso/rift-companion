@@ -39,6 +39,10 @@ pub struct AppSettings {
     /// Cola que muestrea el colector: 420 Solo/Dúo o 440 Flex.
     #[serde(default = "default_queue")]
     pub collector_queue_id: i64,
+    /// Aplicar automáticamente la recomendación principal en selección
+    /// ranked. Desactivado por defecto; lo activa el usuario.
+    #[serde(default)]
+    pub auto_apply: bool,
 }
 
 fn default_platform() -> String {
@@ -64,6 +68,7 @@ impl Default for AppSettings {
             collector_tier: default_tier(),
             collector_division: default_division(),
             collector_queue_id: default_queue(),
+            auto_apply: false,
         }
     }
 }

@@ -152,6 +152,50 @@ impl CompositeProvider {
         Some(rec)
     }
 
+    /// Bundle sin red: solo colector local y caché fresca de OP.GG.
+    /// Para el asistente de draft, que no debe machacar OP.GG pidiendo
+    /// cada campeón de la pool en cada selección.
+    pub fn cached_bundle(
+        &self,
+        champion: &ChampionRef,
+        role: Role,
+        mode: RankedMode,
+    ) -> Option<RecommendationBundle> {
+        let local = self.local_recommendation(champion, role, mode);
+        let opgg = self
+            .cache
+            .get_fresh(champion.id, role, mode)
+            .filter(|rec| self.dd.validate(rec).is_ok());
+        choose_bundle(local, opgg)
+    }
+
+    /// Matchups locales de un campeón (n≥30) como evidencia de draft.
+    pub fn local_matchups(
+        &self,
+        champion_id: i64,
+        role: Role,
+        mode: RankedMode,
+    ) -> Vec<crate::draft::MatchupEvidence> {
+        let Some(store) = self.store.as_ref() else {
+            return Vec::new();
+        };
+        let Some(patch) = patch_of_version(&self.dd.version) else {
+            return Vec::new();
+        };
+        store
+            .aggregate(champion_id, role, mode, &patch)
+            .matchups
+            .iter()
+            .filter(|matchup| matchup.games >= 30)
+            .map(|matchup| crate::draft::MatchupEvidence {
+                opponent_id: matchup.value,
+                win_rate: matchup.win_rate(),
+                games: matchup.games,
+                source: "local",
+            })
+            .collect()
+    }
+
     async fn opgg_recommendation(
         &self,
         champion: &ChampionRef,

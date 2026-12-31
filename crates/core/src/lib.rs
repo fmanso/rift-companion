@@ -9,6 +9,7 @@ pub mod cache;
 pub mod collector;
 pub mod datadragon;
 pub mod diag;
+pub mod draft;
 pub mod error;
 pub mod lcu;
 pub mod lockfile;

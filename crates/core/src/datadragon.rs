@@ -17,6 +17,42 @@ pub struct NamedId {
     pub icon_path: Option<String>,
 }
 
+/// Perfil heurístico de un campeón desde Data Dragon: etiquetas
+/// (Tank, Mage, Marksman…) y la escala 0-10 de ataque/magia/defensa.
+/// Sirve para estimar composición; es una heurística, no una verdad.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ChampionProfile {
+    pub tags: Vec<String>,
+    pub attack: i64,
+    pub magic: i64,
+    pub defense: i64,
+}
+
+impl ChampionProfile {
+    pub fn has_tag(&self, tag: &str) -> bool {
+        self.tags.iter().any(|t| t.eq_ignore_ascii_case(tag))
+    }
+
+    /// Peso físico estimado 0..1 desde attack vs magic.
+    pub fn physical_weight(&self) -> f64 {
+        let total = self.attack + self.magic;
+        if total <= 0 {
+            0.5
+        } else {
+            self.attack as f64 / total as f64
+        }
+    }
+
+    pub fn is_tank(&self) -> bool {
+        self.has_tag("Tank")
+    }
+
+    /// Frontline heurística: tanque o luchador con defensa alta.
+    pub fn is_frontline(&self) -> bool {
+        self.is_tank() || (self.has_tag("Fighter") && self.defense >= 6)
+    }
+}
+
 /// Datos estáticos de Data Dragon con mapeos nombre -> ID.
 /// Se usa para resolver nombres de OP.GG y validar IDs antes de aplicar.
 #[derive(Debug, Clone, Default)]
@@ -24,6 +60,7 @@ pub struct DataDragon {
     pub version: String,
     pub champions: Vec<ChampionRef>,
     champion_by_id: HashMap<i64, ChampionRef>,
+    champion_profiles: HashMap<i64, ChampionProfile>,
     champion_by_name: HashMap<String, i64>,
     items: HashMap<i64, NamedId>,
     item_by_name: HashMap<String, i64>,
@@ -75,6 +112,30 @@ impl DataDragon {
                     dd.champion_by_name.insert(normalize_name(name), id);
                     dd.champion_by_name.insert(normalize_name(key), id);
                     dd.champion_by_id.insert(id, champion.clone());
+                    let info = champ.get("info");
+                    let info_value = |field: &str| {
+                        info.and_then(|info| info.get(field))
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0)
+                    };
+                    dd.champion_profiles.insert(
+                        id,
+                        ChampionProfile {
+                            tags: champ
+                                .get("tags")
+                                .and_then(Value::as_array)
+                                .map(|tags| {
+                                    tags.iter()
+                                        .filter_map(Value::as_str)
+                                        .map(str::to_string)
+                                        .collect()
+                                })
+                                .unwrap_or_default(),
+                            attack: info_value("attack"),
+                            magic: info_value("magic"),
+                            defense: info_value("defense"),
+                        },
+                    );
                     dd.champions.push(champion);
                 }
             }
@@ -213,6 +274,10 @@ impl DataDragon {
 
     pub fn champion(&self, id: i64) -> Option<&ChampionRef> {
         self.champion_by_id.get(&id)
+    }
+
+    pub fn champion_profile(&self, id: i64) -> Option<&ChampionProfile> {
+        self.champion_profiles.get(&id)
     }
 
     pub fn champion_id_by_name(&self, name: &str) -> Option<i64> {
@@ -407,9 +472,12 @@ mod tests {
         DataDragon::from_json(
             "15.1.1".into(),
             &json!({"data": {
-                "Ahri": {"key": "103", "name": "Ahri"},
-                "MonkeyKing": {"key": "62", "name": "Wukong"},
-                "Kaisa": {"key": "145", "name": "Kai'Sa"}
+                "Ahri": {"key": "103", "name": "Ahri", "tags": ["Mage", "Assassin"],
+                         "info": {"attack": 3, "defense": 4, "magic": 8, "difficulty": 5}},
+                "MonkeyKing": {"key": "62", "name": "Wukong", "tags": ["Fighter", "Tank"],
+                               "info": {"attack": 8, "defense": 5, "magic": 2, "difficulty": 3}},
+                "Kaisa": {"key": "145", "name": "Kai'Sa", "tags": ["Marksman"],
+                          "info": {"attack": 8, "defense": 5, "magic": 3, "difficulty": 6}}
             }}),
             &json!({"data": {
                 "6655": {"name": "Luden's Companion"},
@@ -442,5 +510,14 @@ mod tests {
         assert_eq!(dd.style_of_rune(8214), Some(8200));
         assert!(dd.is_rune(5008));
         assert!(!dd.is_item(999999));
+
+        let ahri = dd.champion_profile(103).unwrap();
+        assert!(ahri.has_tag("Mage"));
+        assert!(ahri.physical_weight() < 0.5);
+        assert!(!ahri.is_frontline());
+        let wukong = dd.champion_profile(62).unwrap();
+        assert!(wukong.is_tank() && wukong.is_frontline());
+        assert!(wukong.physical_weight() > 0.5);
+        assert!(dd.champion_profile(999999).is_none());
     }
 }

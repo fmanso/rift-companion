@@ -1,13 +1,77 @@
 use crate::error::{CoreError, CoreResult};
 use crate::lockfile::Lockfile;
 use crate::model::{
-    ApplyReport, ChampSelectState, PostGameSummary, QueueInfo, Recommendation, Role,
+    ApplyReport, ChampSelectState, DraftPhase, DraftPick, PostGameSummary, QueueInfo,
+    Recommendation, Role,
 };
 use serde_json::{json, Value};
 use std::time::Duration;
 
-pub const RUNE_PAGE_NAME: &str = "Rift Companion";
-pub const ITEM_SET_TITLE: &str = "Rift Companion";
+/// Nombre legado (v0.1–v0.4) de la página/set gestionados: se sigue
+/// reconociendo para migrar el existente en vez de crear otro.
+pub const LEGACY_MANAGED_NAME: &str = "Rift Companion";
+/// Prefijo de la página de runas gestionada: «RC · Warwick JG».
+pub const RUNE_PAGE_PREFIX: &str = "RC · ";
+/// Prefijo del item set gestionado: «Rift Companion · Warwick Jungla · OP.GG».
+pub const ITEM_SET_PREFIX: &str = "Rift Companion · ";
+/// Límite de longitud del nombre de página de runas en el cliente.
+pub const RUNE_PAGE_NAME_MAX: usize = 22;
+
+fn role_abbreviation(role: Role) -> &'static str {
+    match role {
+        Role::Top => "TOP",
+        Role::Jungle => "JG",
+        Role::Mid => "MID",
+        Role::Adc => "ADC",
+        Role::Support => "SUP",
+        Role::Unknown => "",
+    }
+}
+
+/// Nombre de la página de runas gestionada según campeón y rol,
+/// recortando el campeón para no pasar de 22 caracteres.
+pub fn rune_page_name(rec: &Recommendation) -> String {
+    let abbreviation = role_abbreviation(rec.role);
+    let suffix = if abbreviation.is_empty() {
+        String::new()
+    } else {
+        format!(" {abbreviation}")
+    };
+    let budget = RUNE_PAGE_NAME_MAX
+        .saturating_sub(RUNE_PAGE_PREFIX.chars().count() + suffix.chars().count());
+    let champion: String = rec.champion_name.chars().take(budget).collect();
+    format!("{RUNE_PAGE_PREFIX}{}{suffix}", champion.trim_end())
+}
+
+/// Etiqueta corta de fuente para nombres: OP.GG, Local o Preset.
+pub fn source_short_label(rec: &Recommendation) -> &'static str {
+    use crate::model::RecommendationSource;
+    match rec.source {
+        RecommendationSource::Local => "Local",
+        RecommendationSource::Preset => "Preset",
+        _ => "OP.GG",
+    }
+}
+
+/// Título del item set gestionado según campeón, rol y fuente.
+pub fn item_set_title(rec: &Recommendation) -> String {
+    format!(
+        "{ITEM_SET_PREFIX}{} {} · {}",
+        rec.champion_name,
+        rec.role.label_es(),
+        source_short_label(rec)
+    )
+}
+
+/// ¿Es esta la página de runas que gestiona la app (nueva o legada)?
+pub fn is_managed_rune_page_name(name: &str) -> bool {
+    name == LEGACY_MANAGED_NAME || name.starts_with(RUNE_PAGE_PREFIX)
+}
+
+/// ¿Es este el item set que gestiona la app (nuevo o legado)?
+pub fn is_managed_item_set_title(title: &str) -> bool {
+    title == LEGACY_MANAGED_NAME || title.starts_with(ITEM_SET_PREFIX)
+}
 
 /// Cliente de la API local del cliente de League (LCU).
 /// Solo habla con 127.0.0.1; el certificado autofirmado del cliente se
@@ -184,7 +248,11 @@ impl LcuClient {
             .await?;
         let existing_id = pages.as_array().and_then(|pages| {
             pages.iter().find_map(|page| {
-                if page.get("name").and_then(Value::as_str) == Some(RUNE_PAGE_NAME) {
+                if page
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_managed_rune_page_name)
+                {
                     page.get("id").and_then(Value::as_i64)
                 } else {
                     None
@@ -199,13 +267,13 @@ impl LcuClient {
                     Some(payload),
                 )
                 .await?;
-                Ok(format!("página «{RUNE_PAGE_NAME}» actualizada"))
+                Ok(format!("página «{}» actualizada", rune_page_name(rec)))
             }
             None => match self
                 .request(reqwest::Method::POST, "/lol-perks/v1/pages", Some(payload))
                 .await
             {
-                Ok(_) => Ok(format!("página «{RUNE_PAGE_NAME}» creada")),
+                Ok(_) => Ok(format!("página «{}» creada", rune_page_name(rec))),
                 Err(e) => Err(CoreError::msg(format!(
                     "no se pudo crear la página (¿sin huecos libres? libera una página): {e}"
                 ))),
@@ -271,7 +339,7 @@ impl LcuClient {
             })),
         )
         .await?;
-        Ok(format!("item set «{ITEM_SET_TITLE}» guardado"))
+        Ok(format!("item set «{}» guardado", item_set_title(rec)))
     }
 }
 
@@ -385,7 +453,7 @@ pub fn parse_end_of_game(value: &Value) -> Option<PostGameSummary> {
 
 pub fn rune_page_payload(rec: &Recommendation) -> Value {
     json!({
-        "name": RUNE_PAGE_NAME,
+        "name": rune_page_name(rec),
         "primaryStyleId": rec.primary_style_id,
         "subStyleId": rec.sub_style_id,
         "selectedPerkIds": rec.rune_ids,
@@ -412,7 +480,7 @@ pub fn item_set_payload(rec: &Recommendation) -> Value {
         blocks.push(item_block("Situacionales", &rec.situational_item_ids));
     }
     json!({
-        "title": ITEM_SET_TITLE,
+        "title": item_set_title(rec),
         "type": "custom",
         "map": "any",
         "mode": "any",
@@ -432,7 +500,11 @@ pub fn merge_item_sets(current: &Value, rec: &Recommendation) -> Vec<Value> {
         .and_then(Value::as_array)
         .map(|sets| {
             sets.iter()
-                .filter(|set| set.get("title").and_then(Value::as_str) != Some(ITEM_SET_TITLE))
+                .filter(|set| {
+                    !set.get("title")
+                        .and_then(Value::as_str)
+                        .is_some_and(is_managed_item_set_title)
+                })
                 .cloned()
                 .collect()
         })
@@ -486,6 +558,127 @@ pub fn parse_lobby_queue(lobby: &Value) -> Option<QueueInfo> {
     let config = lobby.get("gameConfig")?;
     let queue_id = config.get("queueId").and_then(Value::as_i64)?;
     Some(QueueInfo::new(Some(queue_id), None))
+}
+
+fn draft_picks(team: Option<&Vec<Value>>, local_cell: Option<i64>) -> Vec<DraftPick> {
+    team.map(|players| {
+        players
+            .iter()
+            .filter_map(|p| {
+                let champion_id = p.get("championId").and_then(Value::as_i64).unwrap_or(0);
+                if champion_id == 0 {
+                    return None;
+                }
+                Some(DraftPick {
+                    champion_id,
+                    role: Role::from_assigned_position(
+                        p.get("assignedPosition")
+                            .and_then(Value::as_str)
+                            .unwrap_or(""),
+                    ),
+                    is_local: local_cell.is_some()
+                        && p.get("cellId").and_then(Value::as_i64) == local_cell,
+                })
+            })
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+/// Fase del draft desde `timer.phase` y, si no aclara, desde el primer
+/// grupo de acciones sin completar (`actions` es una lista de grupos;
+/// cada acción tiene `type` ban/pick y `completed`).
+pub fn parse_draft_phase(session: &Value) -> DraftPhase {
+    // El timer solo distingue PLANNING / BAN_PICK / FINALIZATION, y
+    // BAN_PICK cubre baneos y picks: mandan las acciones.
+    if let Some(groups) = session.get("actions").and_then(Value::as_array) {
+        let mut any_action = false;
+        for group in groups {
+            let Some(actions) = group.as_array() else {
+                continue;
+            };
+            for action in actions {
+                any_action = true;
+                let completed = action
+                    .get("completed")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if !completed {
+                    return match action.get("type").and_then(Value::as_str) {
+                        Some("ban") => DraftPhase::Ban,
+                        Some("pick") => DraftPhase::Pick,
+                        _ => DraftPhase::Unknown,
+                    };
+                }
+            }
+        }
+        if any_action {
+            return DraftPhase::Finalization;
+        }
+    }
+    match session
+        .get("timer")
+        .and_then(|timer| timer.get("phase"))
+        .and_then(Value::as_str)
+        .map(|phase| phase.to_ascii_uppercase())
+        .as_deref()
+    {
+        // En planificación aún no se banea, pero las sugerencias ya sirven.
+        Some("PLANNING") => DraftPhase::Ban,
+        Some("FINALIZATION") => DraftPhase::Finalization,
+        _ => DraftPhase::Unknown,
+    }
+}
+
+/// Bans completados desde las acciones, por si `bans` aún no los refleja.
+/// Devuelve (aliados, enemigos).
+fn action_bans(session: &Value) -> (Vec<i64>, Vec<i64>) {
+    let mut ally = Vec::new();
+    let mut enemy = Vec::new();
+    if let Some(groups) = session.get("actions").and_then(Value::as_array) {
+        for group in groups {
+            let Some(actions) = group.as_array() else {
+                continue;
+            };
+            for action in actions {
+                if action.get("type").and_then(Value::as_str) != Some("ban")
+                    || !action
+                        .get("completed")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                {
+                    continue;
+                }
+                let champion_id = action
+                    .get("championId")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                if champion_id == 0 {
+                    continue;
+                }
+                if action
+                    .get("isAllyAction")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true)
+                {
+                    ally.push(champion_id);
+                } else {
+                    enemy.push(champion_id);
+                }
+            }
+        }
+    }
+    (ally, enemy)
+}
+
+fn merge_ids(primary: Vec<i64>, extra: Vec<i64>) -> Vec<i64> {
+    let mut merged = primary;
+    for id in extra {
+        if !merged.contains(&id) {
+            merged.push(id);
+        }
+    }
+    merged
 }
 
 /// Parsea la sesión de selección de campeón de la LCU.
@@ -544,6 +737,7 @@ pub fn parse_champ_select_session(session: &Value, phase: String) -> ChampSelect
     };
 
     let bans = session.get("bans");
+    let (action_ally_bans, action_enemy_bans) = action_bans(session);
     ChampSelectState {
         phase,
         queue: None,
@@ -552,14 +746,23 @@ pub fn parse_champ_select_session(session: &Value, phase: String) -> ChampSelect
         enemy_lane_champion_id,
         enemy_champion_ids: champion_ids(their_team),
         ally_champion_ids: champion_ids(my_team),
-        enemy_ban_ids: ban_ids(
-            bans.and_then(|b| b.get("theirTeamBans"))
-                .and_then(Value::as_array),
+        enemy_ban_ids: merge_ids(
+            ban_ids(
+                bans.and_then(|b| b.get("theirTeamBans"))
+                    .and_then(Value::as_array),
+            ),
+            action_enemy_bans,
         ),
-        ally_ban_ids: ban_ids(
-            bans.and_then(|b| b.get("myTeamBans"))
-                .and_then(Value::as_array),
+        ally_ban_ids: merge_ids(
+            ban_ids(
+                bans.and_then(|b| b.get("myTeamBans"))
+                    .and_then(Value::as_array),
+            ),
+            action_ally_bans,
         ),
+        draft_phase: parse_draft_phase(session),
+        ally_picks: draft_picks(my_team, local_cell),
+        enemy_picks: draft_picks(their_team, None),
     }
 }
 
@@ -620,9 +823,78 @@ mod tests {
     }
 
     #[test]
+    fn parses_draft_phase_bans_and_picks_with_positions() {
+        // Fase de baneos según timer; bans desde acciones completadas.
+        let session = json!({
+            "localPlayerCellId": 1,
+            "timer": {"phase": "BAN_PICK", "adjustedTimeLeftInPhase": 20000},
+            "myTeam": [
+                {"cellId": 0, "championId": 0, "assignedPosition": "top"},
+                {"cellId": 1, "championId": 0, "championPickIntent": 19, "assignedPosition": "jungle"}
+            ],
+            "theirTeam": [
+                {"cellId": 5, "championId": 0, "assignedPosition": "jungle"}
+            ],
+            "bans": {"myTeamBans": [], "theirTeamBans": [157]},
+            "actions": [
+                [
+                    {"type": "ban", "championId": 84, "completed": true, "isAllyAction": true, "actorCellId": 0},
+                    {"type": "ban", "championId": 0, "completed": false, "isAllyAction": true, "actorCellId": 1}
+                ],
+                [
+                    {"type": "pick", "championId": 0, "completed": false, "isAllyAction": true, "actorCellId": 0}
+                ]
+            ]
+        });
+        let state = parse_champ_select_session(&session, "ChampSelect".into());
+        assert_eq!(state.draft_phase, DraftPhase::Ban);
+        assert_eq!(state.ally_ban_ids, vec![84]);
+        assert_eq!(state.enemy_ban_ids, vec![157]);
+        assert!(state.ally_picks.is_empty());
+
+        // Sin timer claro manda el primer grupo sin completar: picks.
+        let session = json!({
+            "localPlayerCellId": 2,
+            "timer": {"phase": ""},
+            "myTeam": [
+                {"cellId": 0, "championId": 266, "assignedPosition": "top"},
+                {"cellId": 2, "championId": 0, "assignedPosition": "middle"}
+            ],
+            "theirTeam": [
+                {"cellId": 5, "championId": 238, "assignedPosition": "middle"},
+                {"cellId": 6, "championId": 64, "assignedPosition": "jungle"}
+            ],
+            "actions": [
+                [{"type": "ban", "championId": 157, "completed": true, "isAllyAction": true}],
+                [{"type": "pick", "championId": 266, "completed": true, "isAllyAction": true}],
+                [{"type": "pick", "championId": 0, "completed": false, "isAllyAction": true}]
+            ]
+        });
+        let state = parse_champ_select_session(&session, "ChampSelect".into());
+        assert_eq!(state.draft_phase, DraftPhase::Pick);
+        assert_eq!(state.ally_picks.len(), 1);
+        assert_eq!(state.ally_picks[0].role, Role::Top);
+        assert!(!state.ally_picks[0].is_local);
+        assert_eq!(state.enemy_picks.len(), 2);
+        assert_eq!(state.enemy_lane_champion_id, Some(238));
+
+        // Todo completado: draft cerrado.
+        let session = json!({
+            "timer": {"phase": "FINALIZATION"},
+            "actions": [[{"type": "pick", "championId": 103, "completed": true, "isAllyAction": true}]]
+        });
+        assert_eq!(parse_draft_phase(&session), DraftPhase::Finalization);
+        let session = json!({
+            "actions": [[{"type": "pick", "championId": 103, "completed": true, "isAllyAction": true}]]
+        });
+        assert_eq!(parse_draft_phase(&session), DraftPhase::Finalization);
+        assert_eq!(parse_draft_phase(&json!({})), DraftPhase::Unknown);
+    }
+
+    #[test]
     fn rune_page_payload_shape() {
         let payload = rune_page_payload(&sample_rec());
-        assert_eq!(payload["name"], json!(RUNE_PAGE_NAME));
+        assert_eq!(payload["name"], json!("RC · Ahri MID"));
         assert_eq!(payload["primaryStyleId"], json!(8200));
         assert_eq!(payload["subStyleId"], json!(8300));
         assert_eq!(payload["selectedPerkIds"].as_array().unwrap().len(), 9);
@@ -643,12 +915,68 @@ mod tests {
         assert_eq!(merged.len(), 3);
         assert_eq!(merged[0]["title"], json!("Mi set de Ahri"));
         assert_eq!(merged[1]["title"], json!("ARAM locura"));
-        assert_eq!(merged[2]["title"], json!(ITEM_SET_TITLE));
+        assert_eq!(
+            merged[2]["title"],
+            json!("Rift Companion · Ahri Central · OP.GG")
+        );
         assert_eq!(merged[2]["associatedChampions"], json!([103]));
         let blocks = merged[2]["blocks"].as_array().unwrap();
         assert_eq!(blocks.len(), 3);
         assert_eq!(blocks[1]["items"][0]["id"], json!("6655"));
     }
+    #[test]
+    fn managed_names_carry_champion_role_and_source_within_limit() {
+        let mut rec = sample_rec();
+        rec.champion_name = "Warwick".into();
+        rec.role = Role::Jungle;
+        assert_eq!(rune_page_name(&rec), "RC · Warwick JG");
+        assert_eq!(
+            item_set_title(&rec),
+            "Rift Companion · Warwick Jungla · OP.GG"
+        );
+
+        // Campeón largo: se recorta para no pasar de 22 caracteres.
+        rec.champion_name = "Nunu y Willump".into();
+        rec.role = Role::Support;
+        let name = rune_page_name(&rec);
+        assert!(name.chars().count() <= RUNE_PAGE_NAME_MAX, "{name}");
+        assert!(name.starts_with("RC · Nunu"));
+        assert!(name.ends_with(" SUP"));
+
+        // Fuente local etiquetada en el item set.
+        rec.source = RecommendationSource::Local;
+        assert!(item_set_title(&rec).ends_with("· Local"));
+
+        // Identificación de la gestionada: nueva y legada, no las del usuario.
+        assert!(is_managed_rune_page_name("RC · Warwick JG"));
+        assert!(is_managed_rune_page_name("Rift Companion"));
+        assert!(!is_managed_rune_page_name("Mi página de Warwick"));
+        assert!(is_managed_item_set_title(
+            "Rift Companion · Ahri Central · Local"
+        ));
+        assert!(is_managed_item_set_title("Rift Companion"));
+        assert!(!is_managed_item_set_title("Rift Companion personal"));
+    }
+
+    #[test]
+    fn merge_replaces_legacy_and_new_managed_sets_only() {
+        let current = json!({
+            "itemSets": [
+                {"title": "Rift Companion", "blocks": []},
+                {"title": "Rift Companion · Warwick Jungla · OP.GG", "blocks": []},
+                {"title": "Mi set", "blocks": []}
+            ],
+            "timestamp": 1
+        });
+        let merged = merge_item_sets(&current, &sample_rec());
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0]["title"], json!("Mi set"));
+        assert_eq!(
+            merged[1]["title"],
+            json!("Rift Companion · Ahri Central · OP.GG")
+        );
+    }
+
     #[test]
     fn parses_queues_from_gameflow_and_lobby() {
         let solo = json!({"gameData": {"queue": {"id": 420, "name": "Ranked Solo/Duo"}}});

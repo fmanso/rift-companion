@@ -4,10 +4,14 @@ use rift_core::cache::RecommendationCache;
 use rift_core::collector::{Collector, CollectorConfig, CollectorProgress};
 use rift_core::datadragon::{cache_icon, DataDragon};
 use rift_core::diag::DiagLog;
+use rift_core::draft::{
+    analyze_composition, rank_pool_picks, situational_plan, suggest_bans, MatchupEvidence,
+    PoolChampionData,
+};
 use rift_core::lcu::LcuClient;
 use rift_core::model::{
-    patch_of_version, ranked_gate, ChampionRef, QueueInfo, RankedGate, RankedMode, Recommendation,
-    Role,
+    patch_of_version, ranked_gate, ChampSelectState, ChampionRef, DraftPhase, QueueInfo,
+    RankedGate, RankedMode, Recommendation, Role,
 };
 use rift_core::preset::load_presets;
 use rift_core::provider::{CompositeProvider, RecommendationProvider};
@@ -84,7 +88,21 @@ struct AppState {
     blocked_message: Option<String>,
     enemy_lane_champion_id: Option<i64>,
     last_fetch_key: Option<(i64, Role, RankedMode)>,
+    /// Última sesión de selección vista (draft completo).
+    draft_state: Option<ChampSelectState>,
+    /// Firma del draft ya pintado, para no recalcular en cada polling.
+    draft_signature: String,
+    /// Peticiones nuevas a OP.GG que quedan en esta selección para el
+    /// asistente de draft (la caché y el dato local no gastan).
+    draft_fetch_budget: usize,
+    /// Variante situacional calculada sobre la recomendación principal.
+    situational_variant: Option<Recommendation>,
+    /// Combinación ya auto-aplicada (o aplicada a mano): no se repite.
+    auto_applied_key: Option<(i64, Role, RankedMode, String)>,
 }
+
+/// Máximo de peticiones nuevas a OP.GG por selección para el draft.
+const MAX_DRAFT_FETCHES: usize = 3;
 
 struct Paths {
     cache_dir: PathBuf,
@@ -961,6 +979,8 @@ fn fetch_recommendation(ctx: &AppCtx, weak: slint::Weak<AppWindow>, force: bool)
                 ensure_profile(&ctx, &weak);
                 ensure_recent_matches(&ctx, &weak);
                 paint_personal(&ctx, &weak);
+                refresh_draft(&ctx, &weak);
+                maybe_auto_apply(&ctx, &weak);
             }
             Err(e) => {
                 ctx.log.log(&format!("recomendación fallida: {e}"));
@@ -1040,6 +1060,403 @@ fn paint_collector_status(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
         if !ui.get_collector_running() {
             ui.set_collector_status(SharedString::from(text.as_str()));
         }
+    });
+}
+
+/// Firma del draft visible: si no cambia, no se recalcula el asistente.
+fn draft_signature(state: &AppState, draft: &ChampSelectState) -> String {
+    format!(
+        "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{}|{:?}",
+        draft.draft_phase,
+        draft.ally_ban_ids,
+        draft.enemy_ban_ids,
+        draft.ally_picks,
+        draft.enemy_picks,
+        draft.local_role,
+        state.current_mode.slug(),
+        state.recommendation.as_ref().map(|rec| rec.champion_id),
+    )
+}
+
+/// Evidencia de counters de un campeón de la pool desde el bundle
+/// (principal y contraste) más los matchups locales. Sin duplicar
+/// rival: el dato local manda sobre OP.GG para el mismo matchup.
+fn pool_counter_evidence(
+    provider: &CompositeProvider,
+    bundle: Option<&rift_core::provider::RecommendationBundle>,
+    champion_id: i64,
+    role: Role,
+    mode: RankedMode,
+) -> Vec<MatchupEvidence> {
+    let mut evidence: Vec<MatchupEvidence> = provider.local_matchups(champion_id, role, mode);
+    if let Some(bundle) = bundle {
+        for rec in std::iter::once(&bundle.main).chain(bundle.contrast.iter()) {
+            if rec.source.is_local() {
+                continue; // ya viene de local_matchups con su muestra
+            }
+            for counter in &rec.weak_counters {
+                if !evidence
+                    .iter()
+                    .any(|entry| entry.opponent_id == counter.champion_id)
+                {
+                    evidence.push(MatchupEvidence {
+                        opponent_id: counter.champion_id,
+                        win_rate: counter.win_rate,
+                        games: counter.play,
+                        source: "OP.GG",
+                    });
+                }
+            }
+        }
+    }
+    evidence
+}
+
+/// Recalcula el asistente de draft si el draft visible cambió.
+/// Reutiliza caché de 12 h y dato local; como máximo
+/// MAX_DRAFT_FETCHES peticiones nuevas a OP.GG por selección.
+fn refresh_draft(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
+    let snapshot = {
+        let mut guard = ctx.state.lock().unwrap();
+        let Some(draft) = guard.draft_state.clone() else {
+            return;
+        };
+        if guard.phase != "ChampSelect" || guard.blocked_message.is_some() {
+            return;
+        }
+        let signature = draft_signature(&guard, &draft);
+        if signature == guard.draft_signature {
+            return;
+        }
+        guard.draft_signature = signature;
+        let (Some(dd), Some(provider)) = (guard.dd.clone(), guard.provider.clone()) else {
+            return;
+        };
+        (
+            draft,
+            dd,
+            provider,
+            guard.settings.pool.clone(),
+            guard.current_mode,
+            guard.recommendation.clone(),
+            guard.profile.as_ref().map(|p| p.account.puuid.clone()),
+            guard
+                .matches_by_mode
+                .get(&guard.current_mode)
+                .cloned()
+                .unwrap_or_default(),
+        )
+    };
+    let (draft, dd, provider, pool, mode, recommendation, puuid, matches) = snapshot;
+    let ctx = ctx.clone();
+    let weak = weak.clone();
+    ctx.handle.clone().spawn(async move {
+        // Pool ordenada: primero tu rol (ranking y baneos de tu línea).
+        let mut entries = pool.clone();
+        entries.sort_by_key(|entry| entry.role != draft.local_role);
+        let mut pool_data: Vec<PoolChampionData> = Vec::new();
+        let mut without_data = 0usize;
+        for entry in &entries {
+            let Some(champion) = dd.champion(entry.champion_id).cloned() else {
+                continue;
+            };
+            let mut bundle = provider.cached_bundle(&champion, entry.role, mode);
+            if bundle.is_none() {
+                let budget_left = {
+                    let mut guard = ctx.state.lock().unwrap();
+                    if guard.draft_fetch_budget > 0 {
+                        guard.draft_fetch_budget -= 1;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if budget_left {
+                    bundle = provider
+                        .recommendation(&champion, entry.role, mode)
+                        .await
+                        .ok();
+                }
+            }
+            if bundle.is_none() {
+                without_data += 1;
+            }
+            let weak_counters = pool_counter_evidence(
+                &provider,
+                bundle.as_ref(),
+                entry.champion_id,
+                entry.role,
+                mode,
+            )
+            .into_iter()
+            .filter(|evidence| evidence.win_rate < 0.5)
+            .collect::<Vec<_>>();
+            let lane_matchup = draft.enemy_lane_champion_id.and_then(|enemy_id| {
+                let local = provider
+                    .local_matchups(entry.champion_id, entry.role, mode)
+                    .into_iter()
+                    .find(|evidence| evidence.opponent_id == enemy_id);
+                local.or_else(|| {
+                    bundle.as_ref().and_then(|bundle| {
+                        std::iter::once(&bundle.main)
+                            .chain(bundle.contrast.iter())
+                            .filter(|rec| !rec.source.is_local())
+                            .flat_map(|rec| {
+                                rec.weak_counters.iter().chain(rec.strong_counters.iter())
+                            })
+                            .find(|counter| counter.champion_id == enemy_id)
+                            .map(|counter| MatchupEvidence {
+                                opponent_id: enemy_id,
+                                win_rate: counter.win_rate,
+                                games: counter.play,
+                                source: "OP.GG",
+                            })
+                    })
+                })
+            });
+            let ally_ids: HashSet<i64> = draft
+                .ally_picks
+                .iter()
+                .filter(|pick| !pick.is_local)
+                .map(|pick| pick.champion_id)
+                .collect();
+            let ally_synergies = bundle
+                .as_ref()
+                .map(|bundle| {
+                    std::iter::once(&bundle.main)
+                        .chain(bundle.contrast.iter())
+                        .flat_map(|rec| rec.synergies.iter())
+                        .filter(|synergy| ally_ids.contains(&synergy.champion_id))
+                        .map(|synergy| (synergy.champion_id, synergy.win_rate, synergy.play))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let personal = puuid.as_ref().map(|puuid| {
+                let stats =
+                    personal_champion_stats(&matches, puuid, entry.champion_id, mode);
+                (stats.games, stats.wins)
+            });
+            pool_data.push(PoolChampionData {
+                champion_id: entry.champion_id,
+                champion_name: entry.champion_name.clone(),
+                role: entry.role,
+                weak_counters,
+                lane_matchup,
+                ally_synergies,
+                personal,
+                profile: dd.champion_profile(entry.champion_id).cloned(),
+            });
+        }
+
+        let excluded: HashSet<i64> = draft
+            .ally_ban_ids
+            .iter()
+            .chain(draft.enemy_ban_ids.iter())
+            .chain(draft.ally_champion_ids.iter())
+            .chain(draft.enemy_champion_ids.iter())
+            .copied()
+            .collect();
+        let name_of = |id: i64| {
+            dd.champion(id)
+                .map(|c| c.name.clone())
+                .unwrap_or_else(|| format!("Campeón {id}"))
+        };
+        let bans = suggest_bans(&pool_data, &excluded, name_of, 5);
+
+        let ally_ids: Vec<i64> = draft
+            .ally_picks
+            .iter()
+            .filter(|pick| !pick.is_local)
+            .map(|pick| pick.champion_id)
+            .collect();
+        let enemy_ids: Vec<i64> = draft
+            .enemy_picks
+            .iter()
+            .map(|pick| pick.champion_id)
+            .collect();
+        let profile_of = |id: i64| dd.champion_profile(id).cloned();
+        let ally_comp = analyze_composition(&ally_ids, profile_of);
+        let enemy_comp = analyze_composition(&enemy_ids, profile_of);
+        let enemy_lane_name = draft.enemy_lane_champion_id.map(name_of);
+        let ranking = rank_pool_picks(
+            &pool_data,
+            draft.local_role,
+            &ally_comp,
+            enemy_lane_name.as_deref(),
+        );
+
+        // Build situacional sobre la recomendación principal.
+        let plan = recommendation.as_ref().and_then(|rec| {
+            situational_plan(
+                rec,
+                dd.champion_profile(rec.champion_id),
+                &enemy_comp,
+                name_of,
+                |id| dd.is_item(id),
+            )
+        });
+        let situational_text = plan
+            .as_ref()
+            .map(|plan| {
+                plan.adjustments
+                    .iter()
+                    .map(|adjustment| {
+                        let item = dd.item_name(adjustment.item_id).unwrap_or("Objeto");
+                        match adjustment.replaces_item_id {
+                            Some(old) => format!(
+                                "• {item} en vez de {}: {}",
+                                dd.item_name(old).unwrap_or("las botas actuales"),
+                                adjustment.reason
+                            ),
+                            None => format!("• {item}: {}", adjustment.reason),
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default();
+        {
+            let mut guard = ctx.state.lock().unwrap();
+            guard.situational_variant = plan.map(|plan| plan.variant);
+        }
+
+        let draft_note = if pool.is_empty() {
+            "Define tu pool en «Colector local» para recibir sugerencias de baneo y ranking de pick."
+                .to_string()
+        } else if without_data > 0 {
+            format!(
+                "{without_data} campeón(es) de tu pool sin datos en caché y sin presupuesto de peticiones en esta selección; se completarán en próximas selecciones."
+            )
+        } else {
+            String::new()
+        };
+        let ranking_lines: Vec<SharedString> = ranking
+            .iter()
+            .map(|entry| {
+                let components: Vec<String> = entry
+                    .components
+                    .iter()
+                    .map(|component| match component.points {
+                        Some(points) => format!(
+                            "{} {:+.1} ({})",
+                            component.label, points, component.detail
+                        ),
+                        None => format!("{} sin datos ({})", component.label, component.detail),
+                    })
+                    .collect();
+                SharedString::from(
+                    format!(
+                        "{} · {:.1} pts — {}",
+                        entry.champion_name,
+                        entry.score,
+                        components.join(" · ")
+                    )
+                    .as_str(),
+                )
+            })
+            .collect();
+        let mut ban_payloads = Vec::new();
+        for suggestion in &bans {
+            let icon = icon_payload(
+                &ctx.paths.cache_dir,
+                dd.champion_icon_url(suggestion.champion_id),
+                format!("champion-{}.png", suggestion.champion_id),
+                suggestion.champion_name.clone(),
+            )
+            .await;
+            ban_payloads.push(MatchupPayload {
+                label: suggestion.champion_name.clone(),
+                detail: suggestion.reasons.join("; "),
+                path: icon.path,
+                highlighted: false,
+            });
+        }
+        let phase_label = draft.draft_phase.label_es().to_string();
+        let comp_ally = ally_comp.summary_es(name_of);
+        let comp_enemy = enemy_comp.summary_es(name_of);
+        let has_situational = !situational_text.is_empty();
+        let _ = weak.upgrade_in_event_loop(move |ui| {
+            if ui.get_unsupported_mode() {
+                return;
+            }
+            ui.set_show_draft(true);
+            ui.set_draft_phase_label(SharedString::from(phase_label.as_str()));
+            ui.set_draft_note(SharedString::from(draft_note.as_str()));
+            ui.set_ban_suggestions(matchup_items(&ban_payloads));
+            ui.set_pick_ranking(ModelRc::new(VecModel::from(ranking_lines)));
+            ui.set_comp_ally_text(SharedString::from(comp_ally.as_str()));
+            ui.set_comp_enemy_text(SharedString::from(comp_enemy.as_str()));
+            ui.set_has_situational(has_situational);
+            ui.set_situational_text(SharedString::from(situational_text.as_str()));
+        });
+        maybe_auto_apply(&ctx, &weak);
+    });
+}
+
+/// Aplica la recomendación principal automáticamente si el ajuste está
+/// activo y se cumplen todas las condiciones: selección ranked, fase
+/// de pick (nunca baneos), campeón detectado = recomendación, y esa
+/// combinación no se ha aplicado ya. Una vez por campeón+rol+modo+fuente.
+fn maybe_auto_apply(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
+    let rec = {
+        let mut guard = ctx.state.lock().unwrap();
+        if !guard.settings.auto_apply
+            || guard.manual_mode
+            || guard.phase != "ChampSelect"
+            || guard.blocked_message.is_some()
+        {
+            return;
+        }
+        let Some(draft) = &guard.draft_state else {
+            return;
+        };
+        if !matches!(
+            draft.draft_phase,
+            DraftPhase::Pick | DraftPhase::Finalization
+        ) {
+            return;
+        }
+        let Some(rec) = guard.recommendation.clone() else {
+            return;
+        };
+        // Solo si la recomendación es del campeón que tienes elegido.
+        if guard.auto_champion.as_ref().map(|c| c.id) != Some(rec.champion_id) {
+            return;
+        }
+        let key = (
+            rec.champion_id,
+            rec.role,
+            rec.mode,
+            rec.source.label_es().to_string(),
+        );
+        if guard.auto_applied_key.as_ref() == Some(&key) {
+            return;
+        }
+        guard.auto_applied_key = Some(key);
+        rec
+    };
+    ctx.log.log(&format!(
+        "auto-aplicar: {} {} ({})",
+        rec.champion_name,
+        rec.mode.label_es(),
+        rec.source.label_es()
+    ));
+    let ctx = ctx.clone();
+    let weak = weak.clone();
+    let _ = weak.upgrade_in_event_loop(|ui| ui.set_busy(true));
+    ctx.handle.clone().spawn(async move {
+        let message = match LcuClient::connect() {
+            Ok(client) => format!(
+                "Aplicado automáticamente: {}",
+                client.apply(&rec).await.summary_es()
+            ),
+            Err(e) => format!("Auto-aplicar no pudo conectar con el cliente: {e}"),
+        };
+        ctx.log.log(&format!("auto-aplicar resultado: {message}"));
+        let _ = weak.upgrade_in_event_loop(move |ui| {
+            ui.set_busy(false);
+            ui.set_status_message(SharedString::from(message.as_str()));
+        });
     });
 }
 
@@ -1128,7 +1545,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(&paths.data_dir)?;
 
     let log = Arc::new(DiagLog::new(paths.config_dir.join("rift-companion.log")));
-    log.log("arranque de Rift Companion 0.4");
+    log.log("arranque de Rift Companion 0.5");
 
     // Posición de ventana recordada entre sesiones.
     let window_path = paths.config_dir.join("window.json");
@@ -1153,6 +1570,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Duration::from_secs(2),
             move || {
                 if let Some(ui) = weak.upgrade() {
+                    if ui.window().is_maximized() || ui.window().is_minimized() {
+                        return;
+                    }
                     let pos = ui.window().position();
                     let current = (pos.x, pos.y);
                     let mut guard = last.lock().unwrap();
@@ -1241,6 +1661,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ui.set_settings_status(SharedString::from(key_status.as_str()));
     }
     ui.set_pool_text(SharedString::from(pool_to_text(&settings.pool).as_str()));
+    ui.set_auto_apply(settings.auto_apply);
     ui.set_tier_names(ModelRc::new(VecModel::from(
         TIERS
             .iter()
@@ -1371,8 +1792,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             fetch_postgame(&ctx, &weak);
                         }
                         if champ_select.phase == "ChampSelect" && previous_phase != "ChampSelect" {
+                            {
+                                let mut guard = state.lock().unwrap();
+                                guard.draft_fetch_budget = MAX_DRAFT_FETCHES;
+                                guard.draft_signature = String::new();
+                                guard.situational_variant = None;
+                            }
                             let _ = weak.upgrade_in_event_loop(|ui| {
                                 ui.set_show_postgame(false);
+                            });
+                        }
+                        if champ_select.phase != "ChampSelect"
+                            && previous_phase == "ChampSelect"
+                        {
+                            let _ = weak.upgrade_in_event_loop(|ui| {
+                                ui.set_show_draft(false);
+                                ui.set_draft_phase_label(SharedString::from(""));
                             });
                         }
                         previous_phase = champ_select.phase.clone();
@@ -1414,6 +1849,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 changed = true;
                             }
                             guard.phase = champ_select.phase.clone();
+                            guard.draft_state = Some(champ_select.clone());
                             let blocked = match &gate {
                                 RankedGate::Ranked(mode) => {
                                     if guard.current_mode != *mode {
@@ -1463,6 +1899,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                         });
                         was_connected = true;
+                        if blocked.is_none() && champ_select.phase == "ChampSelect" {
+                            refresh_draft(&ctx, &weak);
+                        }
                         if blocked.is_none() && changed {
                             fetch_recommendation(&ctx, weak.clone(), false);
                         } else if blocked.is_none() && lane_changed {
@@ -1505,6 +1944,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 ui.set_phase_label(SharedString::from(""));
                                 ui.set_queue_label(SharedString::from(""));
                                 ui.set_unsupported_mode(false);
+                                ui.set_show_draft(false);
+                                ui.set_draft_phase_label(SharedString::from(""));
                                 ui.set_enemy_picks(ModelRc::new(
                                     VecModel::<SharedString>::default(),
                                 ));
@@ -1628,6 +2069,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 set_status(&weak, "Todavía no hay recomendación que aplicar.".into());
                 return;
             };
+            {
+                let mut guard = ctx.state.lock().unwrap();
+                guard.auto_applied_key = Some((
+                    rec.champion_id,
+                    rec.role,
+                    rec.mode,
+                    rec.source.label_es().to_string(),
+                ));
+            }
             ctx.log.log(&format!(
                 "aplicar pedido: {} {} ({})",
                 rec.champion_name,
@@ -1705,6 +2155,77 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(ui) = weak.upgrade() {
                 ui.set_show_settings(true);
             }
+        });
+    }
+    {
+        let ctx = ctx.clone();
+        let weak = ui.as_weak();
+        ui.on_auto_apply_changed(move |enabled| {
+            {
+                let mut guard = ctx.state.lock().unwrap();
+                guard.settings.auto_apply = enabled;
+            }
+            ctx.save_settings();
+            ctx.log.log(&format!(
+                "aplicar automáticamente {}",
+                if enabled { "activado" } else { "desactivado" }
+            ));
+            if enabled {
+                maybe_auto_apply(&ctx, &weak);
+            }
+        });
+    }
+    {
+        let ctx = ctx.clone();
+        let weak = ui.as_weak();
+        ui.on_apply_situational_clicked(move || {
+            let (variant, blocked) = {
+                let mut guard = ctx.state.lock().unwrap();
+                // La variante es elección explícita: el auto-aplicar no
+                // debe sobrescribirla después con la principal.
+                if let Some(rec) = guard.recommendation.clone() {
+                    guard.auto_applied_key = Some((
+                        rec.champion_id,
+                        rec.role,
+                        rec.mode,
+                        rec.source.label_es().to_string(),
+                    ));
+                }
+                (
+                    guard.situational_variant.clone(),
+                    guard.blocked_message.clone(),
+                )
+            };
+            if let Some(message) = blocked {
+                set_status(&weak, message);
+                return;
+            }
+            let Some(rec) = variant else {
+                set_status(&weak, "No hay variante situacional calculada.".into());
+                return;
+            };
+            ctx.log.log(&format!(
+                "aplicar variante situacional pedido: {} {}",
+                rec.champion_name,
+                rec.mode.label_es()
+            ));
+            let weak = weak.clone();
+            let log = ctx.log.clone();
+            let _ = weak.upgrade_in_event_loop(|ui| ui.set_busy(true));
+            ctx.handle.spawn(async move {
+                let message = match LcuClient::connect() {
+                    Ok(client) => format!(
+                        "Variante situacional aplicada: {}",
+                        client.apply(&rec).await.summary_es()
+                    ),
+                    Err(e) => format!("No se pudo conectar con el cliente: {e}"),
+                };
+                log.log(&format!("variante situacional resultado: {message}"));
+                let _ = weak.upgrade_in_event_loop(move |ui| {
+                    ui.set_busy(false);
+                    ui.set_status_message(SharedString::from(message.as_str()));
+                });
+            });
         });
     }
     {
@@ -1871,6 +2392,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .log(&format!("pool guardada: {} campeones", entries.len()));
             ui.set_pool_text(SharedString::from(pool_to_text(&entries).as_str()));
             paint_collector_status(&ctx, &weak);
+            ctx.state.lock().unwrap().draft_signature = String::new();
+            refresh_draft(&ctx, &weak);
         });
     }
     {

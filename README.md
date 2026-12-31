@@ -8,7 +8,7 @@ habilidades, y la aplica al cliente con un clic.
 Sin overlay dentro de la partida, sin lectura de memoria del juego y sin
 telemetría. Es una app personal de código abierto (MIT).
 
-## Qué hace (v0.4)
+## Qué hace (v0.5)
 
 - **Solo Rankeds**: detecta la cola en el cliente (gameflow/lobby). Solo
   funcionan Ranked Solo/Dúo (420) y Ranked Flex (440), cada una con sus
@@ -23,11 +23,19 @@ telemetría. Es una app personal de código abierto (MIT).
   responde, se usa la caché caducada (etiquetada como tal) o tus presets
   locales.
 - **Aplicar con un clic**, con resultado por parte:
-  - Página de runas propia «Rift Companion», creada o actualizada sin borrar
-    nunca tus páginas. Si no hay hueco libre, te lo dice.
+  - Una única página de runas gestionada, renombrada en cada aplicación
+    según campeón y rol («RC · Warwick JG», dentro del límite de 22
+    caracteres del cliente), creada o actualizada sin borrar nunca tus
+    páginas. Si no hay hueco libre, te lo dice. La página legada
+    «Rift Companion» de versiones anteriores se migra, no se duplica.
   - Hechizos de invocador en la selección actual.
-  - Item set «Rift Companion» fusionado con los tuyos, que se preservan
+  - Un único item set gestionado («Rift Companion · Warwick Jungla ·
+    OP.GG» o «· Local»), fusionado con los tuyos, que se preservan
     intactos. Si tus sets no se pueden leer, no se sobrescribe nada.
+- **Aplicación automática opcional** (desactivada por defecto): si la
+  activas, en selección ranked aplica la recomendación principal en
+  cuanto está lista, una vez por campeón+rol+modo+fuente. Nunca en fase
+  de baneos ni fuera de Rankeds, y no reaplica si tocas algo a mano.
 - **Selección manual** de campeón y rol para probar sin entrar en selección.
 - **Counters y sinergias**: contra quién eres débil/fuerte y con quién
   rindes mejor, con winrate y muestra; si el enemigo de tu línea está
@@ -35,6 +43,28 @@ telemetría. Es una app personal de código abierto (MIT).
 - **Orden de habilidades** con prioridad y secuencia nivel a nivel, y
   botón «Ver en OP.GG» a la página de la recomendación.
 - **Picks enemigos visibles** en la selección, tal como los muestra el cliente.
+- **Asistente de draft (v0.5)**: detecta la fase de baneos/picks y los
+  bans y picks de ambos equipos con posiciones. Sugiere baneos desde los
+  counters débiles de tu pool (dato local con n≥30 y OP.GG, reutilizando
+  la caché de 12 h y con un máximo de 3 peticiones nuevas por selección),
+  excluyendo lo ya baneado/elegido y tu propia pool, cada uno con su
+  motivo y muestra. Ordena tu pool para tu rol con puntuación desglosada
+  —matchup contra el enemigo de tu línea, sinergia con aliados visibles,
+  tu winrate personal reciente y encaje de composición—; lo que no tiene
+  datos se marca «sin datos», nunca se inventa. El análisis de
+  composición (reparto de daño, frontline, CC, curación y supresión
+  enemigas) es una heurística desde Data Dragon y tablas explícitas, y
+  se etiqueta como tal.
+- **Build situacional (v0.5)**: sobre la recomendación principal propone
+  ajustes con motivo según la composición enemiga visible —botas de
+  armadura o resistencia mágica, anti-curación, QSS/velo contra
+  supresión o CC de captura, penetración contra tanques— y los aplica
+  como variante (botas en el núcleo, resto priorizado en situacionales)
+  solo si pulsas su botón. La recomendación base no se toca.
+- **Ventana sin marco (v0.5)**: sin la barra de ventana de Windows;
+  barra de título propia integrada con estado de conexión y botones de
+  minimizar/maximizar/cerrar, arrastre desde la barra, doble clic para
+  maximizar, redimensión por los bordes y esquinas redondeadas.
 - **Registro de diagnóstico** local (`rift-companion.log` en el directorio
   de configuración) con conexión, cola, peticiones y resultados de aplicar.
   Sin datos sensibles. La ventana recuerda su posición entre sesiones.
@@ -163,8 +193,6 @@ Workspace de Cargo con dos crates:
 
 ## Roadmap
 
-- Counters y sinergias locales cuando el colector acumule matchups
-  suficientes (los counters locales ya salen con n≥30 por matchup).
 - Sinergias locales y orden de compra completo en el item set.
 - Historial personal más amplio y evolución por parche.
 

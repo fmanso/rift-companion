@@ -206,13 +206,82 @@ component GhostButton inherits Rectangle {
     }
 }
 
+component WindowButton inherits Rectangle {
+    // kind: 0 minimizar, 1 maximizar/restaurar, 2 cerrar
+    in property <int> kind;
+    in property <bool> maximized: false;
+    callback clicked();
+    width: 46px;
+    height: 34px;
+    border-radius: 8px;
+    background: touch.has-hover ? (root.kind == 2 ? #c42b1c : #ffffff1f) : transparent;
+
+    if root.kind == 0: Rectangle {
+        width: 12px;
+        height: 2px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2 + 4px;
+        background: #d7e3f4;
+    }
+    if root.kind == 1 && !root.maximized: Rectangle {
+        width: 11px;
+        height: 11px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        border-width: 2px;
+        border-color: #d7e3f4;
+        background: transparent;
+    }
+    if root.kind == 1 && root.maximized: Rectangle {
+        width: 10px;
+        height: 10px;
+        x: (parent.width - self.width) / 2 + 2px;
+        y: (parent.height - self.height) / 2 - 2px;
+        border-width: 2px;
+        border-color: #d7e3f4;
+        background: transparent;
+    }
+    if root.kind == 1 && root.maximized: Rectangle {
+        width: 10px;
+        height: 10px;
+        x: (parent.width - self.width) / 2 - 2px;
+        y: (parent.height - self.height) / 2 + 2px;
+        border-width: 2px;
+        border-color: #d7e3f4;
+        background: #0d1b31;
+    }
+    if root.kind == 2: Rectangle {
+        width: 14px;
+        height: 2px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        background: touch.has-hover ? #ffffff : #d7e3f4;
+        transform-rotation: 45deg;
+    }
+    if root.kind == 2: Rectangle {
+        width: 14px;
+        height: 2px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        background: touch.has-hover ? #ffffff : #d7e3f4;
+        transform-rotation: -45deg;
+    }
+    touch := TouchArea {
+        clicked => { root.clicked(); }
+    }
+}
+
 export component AppWindow inherits Window {
     title: "Rift Companion";
     preferred-width: 1040px;
-    preferred-height: 720px;
+    preferred-height: 760px;
     min-width: 900px;
     min-height: 620px;
-    background: @linear-gradient(160deg, #0a1428 0%, #0d1b31 55%, #08222e 100%);
+    // Sin barra de ventana de Windows: barra propia integrada, arrastre
+    // con WindowMoveArea y redimensión por los bordes (winit).
+    no-frame: true;
+    resize-border-width: 6px;
+    background: transparent;
     default-font-family: "Segoe UI";
 
     in property <string> connection-status: "Buscando el cliente de League…";
@@ -269,6 +338,18 @@ export component AppWindow inherits Window {
     in property <bool> show-postgame: false;
     in property <string> postgame-text: "";
 
+    // Asistente de draft y build situacional (v0.5)
+    in-out property <bool> auto-apply: false;
+    in property <bool> show-draft: false;
+    in property <string> draft-phase-label: "";
+    in property <string> draft-note: "";
+    in property <[MatchupItem]> ban-suggestions;
+    in property <[string]> pick-ranking;
+    in property <string> comp-ally-text: "";
+    in property <string> comp-enemy-text: "";
+    in property <bool> has-situational: false;
+    in property <string> situational-text: "";
+
     in property <[string]> champion-names;
     in property <[string]> role-names;
     in property <[string]> enemy-picks;
@@ -301,9 +382,77 @@ export component AppWindow inherits Window {
     callback collector-mode-selected(string);
     callback toggle-contrast-clicked();
     callback open-settings-clicked();
+    callback auto-apply-changed(bool);
+    callback apply-situational-clicked();
+
+    // Contenedor raíz: esquinas redondeadas sobre fondo transparente.
+    Rectangle {
+        background: @linear-gradient(160deg, #0a1428 0%, #0d1b31 55%, #08222e 100%);
+        border-radius: root.maximized ? 0px : 16px;
+        border-width: root.maximized ? 0px : 1px;
+        border-color: #c8aa6e44;
+        clip: true;
+
+        VerticalLayout {
+            // Barra de título propia: arrastrable, doble clic maximiza.
+            HorizontalLayout {
+                height: 42px;
+                padding-left: 16px;
+                padding-right: 6px;
+                spacing: 10px;
+
+                WindowMoveArea {
+                    horizontal-stretch: 1;
+                    HorizontalLayout {
+                        spacing: 10px;
+                        alignment: start;
+                        Rectangle {
+                            width: 10px;
+                            height: 10px;
+                            y: 16px;
+                            border-radius: 5px;
+                            background: root.client-connected ? #0ac8b9 : #e05252;
+                        }
+                        Text {
+                            text: "Rift Companion";
+                            color: #f0e6d2;
+                            font-size: 14px;
+                            font-weight: 800;
+                            letter-spacing: 1px;
+                            vertical-alignment: center;
+                        }
+                        Text {
+                            text: root.draft-phase-label != "" ? root.draft-phase-label : root.phase-label;
+                            color: #9db2ce;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                        }
+                    }
+                    TouchArea {
+                        double-clicked => { root.maximized = !root.maximized; }
+                    }
+                }
+                WindowButton {
+                    kind: 0;
+                    y: 4px;
+                    clicked => { root.minimized = true; }
+                }
+                WindowButton {
+                    kind: 1;
+                    maximized: root.maximized;
+                    y: 4px;
+                    clicked => { root.maximized = !root.maximized; }
+                }
+                WindowButton {
+                    kind: 2;
+                    y: 4px;
+                    clicked => { root.close(); }
+                }
+            }
 
     HorizontalLayout {
         padding: 18px;
+        padding-top: 6px;
         spacing: 16px;
 
         // Columna izquierda: marca, conexión, selección manual, ajustes
@@ -381,6 +530,22 @@ export component AppWindow inherits Window {
                     GhostButton {
                         label: "Actualizar recomendación";
                         clicked => { root.refresh-clicked(); }
+                    }
+                }
+            }
+
+            Card {
+                VerticalLayout {
+                    padding: 14px;
+                    spacing: 8px;
+                    SectionTitle { text: "APLICACIÓN"; }
+                    CheckBox {
+                        text: "Aplicar automáticamente";
+                        checked <=> root.auto-apply;
+                        toggled => { root.auto-apply-changed(root.auto-apply); }
+                    }
+                    MutedText {
+                        text: "En selección ranked, aplica runas, hechizos e item set en cuanto la recomendación esté lista, una vez por campeón. Nunca en baneos ni fuera de Rankeds.";
                     }
                 }
             }
@@ -646,6 +811,47 @@ export component AppWindow inherits Window {
                             }
                         }
 
+                        if root.show-draft: VerticalLayout {
+                            spacing: 10px;
+                            SectionTitle {
+                                text: "ASISTENTE DE DRAFT" + (root.draft-phase-label != "" ? " · " + root.draft-phase-label : "");
+                            }
+                            if root.draft-note != "": MutedText { text: root.draft-note; }
+                            MatchupRow { title: "BANEOS SUGERIDOS PARA TU POOL"; items: root.ban-suggestions; }
+                            VerticalLayout {
+                                spacing: 4px;
+                                SectionTitle { text: "TU POOL PARA ESTE ROL"; }
+                                if root.pick-ranking.length == 0: MutedText {
+                                    text: "Sin campeones de tu pool para este rol (o pool sin definir en el colector).";
+                                }
+                                for line in root.pick-ranking: MutedText {
+                                    text: line;
+                                    color: #d7e3f4;
+                                    font-size: 12px;
+                                }
+                            }
+                            VerticalLayout {
+                                spacing: 4px;
+                                SectionTitle { text: "COMPOSICIONES (HEURÍSTICA)"; }
+                                MutedText { text: "Tu equipo: " + root.comp-ally-text; }
+                                MutedText { text: "Rival: " + root.comp-enemy-text; }
+                            }
+                            if root.has-situational: VerticalLayout {
+                                spacing: 6px;
+                                SectionTitle { text: "BUILD SITUACIONAL"; }
+                                MutedText {
+                                    text: root.situational-text;
+                                    color: #d7e3f4;
+                                    font-size: 13px;
+                                }
+                                GhostButton {
+                                    label: "Aplicar variante situacional";
+                                    enabled: root.can-apply && !root.busy && !root.unsupported-mode;
+                                    clicked => { root.apply-situational-clicked(); }
+                                }
+                            }
+                        }
+
                         VerticalLayout {
                             spacing: 6px;
                             SectionTitle { text: "TU PERFIL"; }
@@ -724,6 +930,24 @@ export component AppWindow inherits Window {
             }
         }
     }
+        }
+
+        // Grip de redimensión (el borde de 6px de winit hace el trabajo).
+        if !root.maximized: Rectangle {
+            width: 18px;
+            height: 18px;
+            x: parent.width - self.width - 3px;
+            y: parent.height - self.height - 3px;
+            Path {
+                width: parent.width;
+                height: parent.height;
+                viewbox-width: 18;
+                viewbox-height: 18;
+                stroke: #c8aa6e88;
+                stroke-width: 2px;
+                commands: "M 16 6 L 6 16 M 16 11 L 11 16";
+            }
+        }
 
     // Acerca de
     if root.show-about: Rectangle {
@@ -743,7 +967,7 @@ export component AppWindow inherits Window {
                     font-weight: 800;
                 }
                 MutedText {
-                    text: "Aplicación personal de código abierto (MIT) que prepara runas, hechizos y objetos durante la selección de campeón. Sin overlay, sin lectura de memoria del juego y sin telemetría.";
+                    text: "Aplicación personal de código abierto (MIT) que prepara runas, hechizos y objetos durante la selección de campeón, con asistente de draft y build situacional. Sin overlay, sin lectura de memoria del juego y sin telemetría.";
                 }
                 MutedText {
                     text: "Interfaz construida con Slint (https://slint.dev), bajo su licencia royalty-free para escritorio.";
@@ -765,3 +989,4 @@ export component AppWindow inherits Window {
         }
     }
 }
+    }

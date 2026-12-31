@@ -328,6 +328,40 @@ impl Recommendation {
     }
 }
 
+/// Fase del draft dentro de la selección de campeón.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DraftPhase {
+    Ban,
+    Pick,
+    /// Todo elegido: últimos segundos para runas/hechizos.
+    Finalization,
+    #[default]
+    Unknown,
+}
+
+impl DraftPhase {
+    pub fn label_es(self) -> &'static str {
+        match self {
+            Self::Ban => "Fase de baneos",
+            Self::Pick => "Fase de picks",
+            Self::Finalization => "Draft cerrado",
+            Self::Unknown => "En selección",
+        }
+    }
+}
+
+/// Un pick visible del draft con su posición asignada si el cliente la da.
+/// En Solo/Dúo los aliados llegan anonimizados: aquí solo hay campeón y
+/// rol, nunca identidad.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DraftPick {
+    pub champion_id: i64,
+    pub role: Role,
+    #[serde(default)]
+    pub is_local: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ChampSelectState {
     pub phase: String,
@@ -340,6 +374,15 @@ pub struct ChampSelectState {
     pub ally_champion_ids: Vec<i64>,
     pub enemy_ban_ids: Vec<i64>,
     pub ally_ban_ids: Vec<i64>,
+    /// Fase del draft (baneos/picks/cerrado) según timer y acciones.
+    #[serde(default)]
+    pub draft_phase: DraftPhase,
+    /// Picks aliados visibles con posición (incluye el tuyo marcado).
+    #[serde(default)]
+    pub ally_picks: Vec<DraftPick>,
+    /// Picks enemigos visibles con posición.
+    #[serde(default)]
+    pub enemy_picks: Vec<DraftPick>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
