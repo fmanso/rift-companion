@@ -1,0 +1,433 @@
+// Rift Companion — interfaz Slint.
+// Tema oscuro azul marino con acentos dorado/teal de inspiración hextech,
+// sin usar ningún asset de Riot: los iconos vienen de Data Dragon.
+
+import { ComboBox, ScrollView, CheckBox } from "std-widgets.slint";
+
+export struct IconItem {
+    icon: image,
+    label: string,
+    has-icon: bool,
+}
+
+component Card inherits Rectangle {
+    background: #101e33;
+    border-color: #c8aa6e33;
+    border-width: 1px;
+    border-radius: 14px;
+    drop-shadow-blur: 18px;
+    drop-shadow-color: #00000066;
+    drop-shadow-offset-y: 4px;
+}
+
+component SectionTitle inherits Text {
+    color: #c8aa6e;
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: 1.6px;
+}
+
+component MutedText inherits Text {
+    color: #9db2ce;
+    font-size: 13px;
+    wrap: word-wrap;
+}
+
+component IconChip inherits VerticalLayout {
+    in property <IconItem> item;
+    width: 68px;
+    spacing: 4px;
+    alignment: start;
+
+    Rectangle {
+        width: 46px;
+        height: 46px;
+        x: (parent.width - self.width) / 2;
+        border-radius: 10px;
+        border-width: 1px;
+        border-color: #c8aa6e55;
+        background: #0a2a3a;
+        clip: true;
+        if root.item.has-icon: Image {
+            source: root.item.icon;
+            width: parent.width;
+            height: parent.height;
+            image-fit: cover;
+        }
+        if !root.item.has-icon: Text {
+            text: "?";
+            color: #0ac8b9;
+            font-size: 20px;
+            font-weight: 700;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+    Text {
+        text: root.item.label;
+        color: #d7e3f4;
+        font-size: 10px;
+        horizontal-alignment: center;
+        wrap: word-wrap;
+    }
+}
+
+component ItemRow inherits VerticalLayout {
+    in property <string> title;
+    in property <[IconItem]> items;
+    spacing: 6px;
+
+    SectionTitle { text: root.title; }
+    if root.items.length == 0: MutedText { text: "Sin datos todavía."; }
+    HorizontalLayout {
+        spacing: 8px;
+        alignment: start;
+        for item in root.items: IconChip { item: item; }
+    }
+}
+
+component GoldButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> enabled: true;
+    callback clicked();
+    height: 48px;
+    border-radius: 12px;
+    background: root.enabled ? @linear-gradient(90deg, #c8aa6e, #f0e6d2) : #3a465c;
+    opacity: root.enabled ? 1.0 : 0.55;
+    animate background { duration: 150ms; }
+
+    Text {
+        text: root.label;
+        color: #0a1428;
+        font-size: 16px;
+        font-weight: 800;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    TouchArea {
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
+        mouse-cursor: root.enabled ? pointer : default;
+    }
+}
+
+component GhostButton inherits Rectangle {
+    in property <string> label;
+    callback clicked();
+    height: 36px;
+    border-radius: 10px;
+    border-width: 1px;
+    border-color: #0ac8b966;
+    background: #0ac8b914;
+
+    Text {
+        text: root.label;
+        color: #0ac8b9;
+        font-size: 13px;
+        font-weight: 700;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    TouchArea {
+        clicked => { root.clicked(); }
+        mouse-cursor: pointer;
+    }
+}
+
+export component AppWindow inherits Window {
+    title: "Rift Companion";
+    preferred-width: 1040px;
+    preferred-height: 720px;
+    min-width: 900px;
+    min-height: 620px;
+    background: @linear-gradient(160deg, #0a1428 0%, #0d1b31 55%, #08222e 100%);
+    default-font-family: "Segoe UI";
+
+    in property <string> connection-status: "Buscando el cliente de League…";
+    in property <bool> client-connected: false;
+    in property <string> phase-label: "";
+    in property <string> champion-name: "Elige un campeón";
+    in property <string> champion-initial: "?";
+    in property <image> champion-icon;
+    in property <bool> has-champion-icon: false;
+    in property <string> role-label: "";
+    in property <string> source-badge: "";
+    in property <string> winrate-label: "";
+    in property <string> skill-order-label: "";
+    in property <string> status-message: "";
+    in property <bool> busy: false;
+    in property <bool> can-apply: false;
+    in property <bool> show-about: false;
+    in-out property <bool> manual-mode: false;
+    in-out property <string> selected-champion-name: "";
+    in-out property <string> selected-role-name: "";
+
+    in property <[string]> champion-names;
+    in property <[string]> role-names;
+    in property <[string]> enemy-picks;
+    in property <[IconItem]> rune-items;
+    in property <[IconItem]> spell-items;
+    in property <[IconItem]> starter-items;
+    in property <[IconItem]> core-items;
+    in property <[IconItem]> situational-items;
+
+    callback champion-selected(string);
+    callback role-selected(string);
+    callback manual-mode-changed(bool);
+    callback refresh-clicked();
+    callback apply-clicked();
+    callback about-clicked();
+
+    HorizontalLayout {
+        padding: 18px;
+        spacing: 16px;
+
+        // Columna izquierda: marca, conexión y selección manual.
+        VerticalLayout {
+            width: 300px;
+            spacing: 14px;
+            alignment: start;
+
+            VerticalLayout {
+                spacing: 2px;
+                Text {
+                    text: "RIFT COMPANION";
+                    color: #f0e6d2;
+                    font-size: 24px;
+                    font-weight: 800;
+                    letter-spacing: 2px;
+                }
+                Text {
+                    text: "Tu build, lista en selección de campeón";
+                    color: #0ac8b9;
+                    font-size: 13px;
+                }
+            }
+
+            Card {
+                VerticalLayout {
+                    padding: 14px;
+                    spacing: 8px;
+                    SectionTitle { text: "CLIENTE DE LEAGUE"; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: start;
+                        Rectangle {
+                            width: 10px;
+                            height: 10px;
+                            y: 5px;
+                            border-radius: 5px;
+                            background: root.client-connected ? #0ac8b9 : #e05252;
+                        }
+                        MutedText { text: root.connection-status; }
+                    }
+                    if root.phase-label != "": MutedText { text: root.phase-label; }
+                }
+            }
+
+            Card {
+                VerticalLayout {
+                    padding: 14px;
+                    spacing: 10px;
+                    SectionTitle { text: "SELECCIÓN MANUAL"; }
+                    CheckBox {
+                        text: "Usar selección manual";
+                        checked <=> root.manual-mode;
+                        toggled => { root.manual-mode-changed(root.manual-mode); }
+                    }
+                    MutedText {
+                        text: "Para probar sin entrar en selección, o si el cliente no detecta tu pick.";
+                    }
+                    ComboBox {
+                        model: root.champion-names;
+                        enabled: root.manual-mode;
+                        current-value <=> root.selected-champion-name;
+                        selected(value) => { root.champion-selected(value); }
+                    }
+                    ComboBox {
+                        model: root.role-names;
+                        enabled: root.manual-mode;
+                        current-value <=> root.selected-role-name;
+                        selected(value) => { root.role-selected(value); }
+                    }
+                    GhostButton {
+                        label: "Actualizar recomendación";
+                        clicked => { root.refresh-clicked(); }
+                    }
+                }
+            }
+
+            Card {
+                VerticalLayout {
+                    padding: 14px;
+                    spacing: 8px;
+                    SectionTitle { text: "PICKS ENEMIGOS VISIBLES"; }
+                    if root.enemy-picks.length == 0: MutedText {
+                        text: "Ninguno todavía.";
+                    }
+                    for pick in root.enemy-picks: Text {
+                        text: "•  " + pick;
+                        color: #d7e3f4;
+                        font-size: 14px;
+                    }
+                }
+            }
+
+            GhostButton {
+                label: "Acerca de y atribuciones";
+                clicked => { root.about-clicked(); }
+            }
+        }
+
+        // Columna derecha: campeón y recomendación.
+        VerticalLayout {
+            spacing: 14px;
+
+            Card {
+                HorizontalLayout {
+                    padding: 16px;
+                    spacing: 16px;
+                    alignment: start;
+
+                    Rectangle {
+                        width: 78px;
+                        height: 78px;
+                        border-radius: 16px;
+                        border-width: 2px;
+                        border-color: #c8aa6e;
+                        background: #0a2a3a;
+                        clip: true;
+                        if root.has-champion-icon: Image {
+                            source: root.champion-icon;
+                            width: parent.width;
+                            height: parent.height;
+                            image-fit: cover;
+                        }
+                        if !root.has-champion-icon: Text {
+                            text: root.champion-initial;
+                            color: #c8aa6e;
+                            font-size: 36px;
+                            font-weight: 800;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    VerticalLayout {
+                        spacing: 4px;
+                        alignment: center;
+                        Text {
+                            text: root.champion-name;
+                            color: #f0e6d2;
+                            font-size: 30px;
+                            font-weight: 800;
+                        }
+                        MutedText {
+                            text: root.role-label;
+                            font-size: 15px;
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+                            if root.source-badge != "": Rectangle {
+                                width: badge-text.preferred-width + 20px;
+                                height: 24px;
+                                border-radius: 12px;
+                                background: #0ac8b922;
+                                border-width: 1px;
+                                border-color: #0ac8b9;
+                                badge-text := Text {
+                                    text: root.source-badge;
+                                    color: #0ac8b9;
+                                    font-size: 12px;
+                                    font-weight: 700;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            if root.winrate-label != "": MutedText {
+                                text: root.winrate-label;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+            }
+
+            Card {
+                vertical-stretch: 1;
+                ScrollView {
+                    VerticalLayout {
+                        padding: 16px;
+                        spacing: 16px;
+                        alignment: start;
+
+                        ItemRow { title: "RUNAS"; items: root.rune-items; }
+                        ItemRow { title: "HECHIZOS"; items: root.spell-items; }
+                        ItemRow { title: "OBJETOS INICIALES"; items: root.starter-items; }
+                        ItemRow { title: "OBJETOS NÚCLEO"; items: root.core-items; }
+                        ItemRow { title: "OBJETOS SITUACIONALES"; items: root.situational-items; }
+
+                        VerticalLayout {
+                            spacing: 6px;
+                            SectionTitle { text: "ORDEN DE HABILIDADES"; }
+                            MutedText {
+                                text: root.skill-order-label == "" ? "Sin datos todavía." : root.skill-order-label;
+                                font-size: 16px;
+                                color: #d7e3f4;
+                            }
+                        }
+                    }
+                }
+            }
+
+            GoldButton {
+                label: root.busy ? "Aplicando…" : "Aplicar al cliente";
+                enabled: root.can-apply && !root.busy;
+                clicked => { root.apply-clicked(); }
+            }
+
+            if root.status-message != "": MutedText {
+                text: root.status-message;
+                font-size: 13px;
+            }
+        }
+    }
+
+    // Acerca de
+    if root.show-about: Rectangle {
+        background: #050b16cc;
+        Card {
+            width: 560px;
+            height: 440px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            VerticalLayout {
+                padding: 24px;
+                spacing: 12px;
+                Text {
+                    text: "Acerca de Rift Companion";
+                    color: #f0e6d2;
+                    font-size: 22px;
+                    font-weight: 800;
+                }
+                MutedText {
+                    text: "Aplicación personal de código abierto (MIT) que prepara runas, hechizos y objetos durante la selección de campeón. Sin overlay, sin lectura de memoria del juego y sin telemetría.";
+                }
+                MutedText {
+                    text: "Interfaz construida con Slint (https://slint.dev), bajo su licencia royalty-free para escritorio.";
+                }
+                MutedText {
+                    text: "Estadísticas y builds: OP.GG (https://op.gg), consultadas con caché local. Iconos y datos estáticos: Data Dragon de Riot Games.";
+                }
+                MutedText {
+                    text: "Rift Companion no está afiliada ni respaldada por Riot Games ni por OP.GG. League of Legends es una marca de Riot Games, Inc.";
+                }
+                GhostButton {
+                    label: "Cerrar";
+                    clicked => { root.about-clicked(); }
+                }
+            }
+        }
+    }
+}

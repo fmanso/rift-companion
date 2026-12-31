@@ -1,0 +1,10 @@
+/target
+**/*.rs.bk
+Cargo.lock.orig
+
+# Configuración y caché locales: nunca al repositorio
+presets.json
+cache/
+config/
+*.lockfile
+.env

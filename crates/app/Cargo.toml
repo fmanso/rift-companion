@@ -1,0 +1,22 @@
+[package]
+name = "rift-companion"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Compañero nativo de selección de campeón para League of Legends"
+
+[[bin]]
+name = "rift-companion"
+path = "src/main.rs"
+
+[dependencies]
+rift-core = { path = "../core" }
+slint = "1.17"
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+directories = "6"
+
+[build-dependencies]
+slint-build = "1.17"

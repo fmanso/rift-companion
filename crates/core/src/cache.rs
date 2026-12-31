@@ -1,0 +1,134 @@
+use crate::error::CoreResult;
+use crate::model::{now_unix, Recommendation, RecommendationSource, Role};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+pub const DEFAULT_TTL_SECS: u64 = 12 * 3600;
+
+#[derive(Debug, Serialize, Deserialize)]
+struct CacheEntry {
+    fetched_at_unix: u64,
+    recommendation: Recommendation,
+}
+
+/// Caché en disco de recomendaciones, una por campeón y rol.
+#[derive(Debug, Clone)]
+pub struct RecommendationCache {
+    dir: PathBuf,
+    ttl_secs: u64,
+}
+
+impl RecommendationCache {
+    pub fn new(dir: PathBuf) -> Self {
+        Self {
+            dir,
+            ttl_secs: DEFAULT_TTL_SECS,
+        }
+    }
+
+    pub fn with_ttl(dir: PathBuf, ttl_secs: u64) -> Self {
+        Self { dir, ttl_secs }
+    }
+
+    fn path(&self, champion_id: i64, role: Role) -> PathBuf {
+        self.dir
+            .join(format!("rec-{champion_id}-{}.json", role.slug()))
+    }
+
+    pub fn put(&self, rec: &Recommendation) -> CoreResult<()> {
+        std::fs::create_dir_all(&self.dir)?;
+        let entry = CacheEntry {
+            fetched_at_unix: rec.fetched_at_unix,
+            recommendation: rec.clone(),
+        };
+        std::fs::write(
+            self.path(rec.champion_id, rec.role),
+            serde_json::to_string(&entry)?,
+        )?;
+        Ok(())
+    }
+
+    fn read(&self, champion_id: i64, role: Role) -> Option<CacheEntry> {
+        let content = std::fs::read_to_string(self.path(champion_id, role)).ok()?;
+        serde_json::from_str(&content).ok()
+    }
+
+    pub fn is_fresh(&self, fetched_at_unix: u64, now: u64) -> bool {
+        now.saturating_sub(fetched_at_unix) < self.ttl_secs
+    }
+
+    /// Recomendación en caché si sigue dentro del TTL.
+    pub fn get_fresh(&self, champion_id: i64, role: Role) -> Option<Recommendation> {
+        let entry = self.read(champion_id, role)?;
+        if self.is_fresh(entry.fetched_at_unix, now_unix()) {
+            let mut rec = entry.recommendation;
+            rec.source = RecommendationSource::Cache;
+            Some(rec)
+        } else {
+            None
+        }
+    }
+
+    /// Recomendación en caché aunque haya caducado, etiquetada como tal.
+    /// Es la reserva cuando la fuente en vivo no responde.
+    pub fn get_any(&self, champion_id: i64, role: Role) -> Option<Recommendation> {
+        let entry = self.read(champion_id, role)?;
+        let mut rec = entry.recommendation;
+        rec.source = if self.is_fresh(entry.fetched_at_unix, now_unix()) {
+            RecommendationSource::Cache
+        } else {
+            RecommendationSource::StaleCache
+        };
+        Some(rec)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::RecommendationSource;
+
+    fn sample(fetched_at: u64) -> Recommendation {
+        Recommendation {
+            champion_id: 103,
+            champion_name: "Ahri".into(),
+            role: Role::Mid,
+            source: RecommendationSource::Opgg,
+            patch: None,
+            win_rate: None,
+            sample_size: None,
+            primary_style_id: 8200,
+            sub_style_id: 8300,
+            rune_ids: vec![8214, 8226, 8210, 8237, 8347, 8304, 5008, 5008, 5001],
+            spell_ids: vec![4, 12],
+            starter_item_ids: vec![],
+            core_item_ids: vec![6655],
+            situational_item_ids: vec![],
+            skill_order: vec!["Q".into()],
+            fetched_at_unix: fetched_at,
+        }
+    }
+
+    #[test]
+    fn ttl_decides_fresh_vs_stale() {
+        let dir = std::env::temp_dir().join(format!("rift-cache-test-{}", std::process::id()));
+        let cache = RecommendationCache::with_ttl(dir.clone(), 3600);
+        let now = now_unix();
+
+        cache.put(&sample(now)).unwrap();
+        assert!(cache.get_fresh(103, Role::Mid).is_some());
+        assert_eq!(
+            cache.get_any(103, Role::Mid).unwrap().source,
+            RecommendationSource::Cache
+        );
+
+        cache.put(&sample(now - 7200)).unwrap();
+        assert!(cache.get_fresh(103, Role::Mid).is_none());
+        assert_eq!(
+            cache.get_any(103, Role::Mid).unwrap().source,
+            RecommendationSource::StaleCache
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
