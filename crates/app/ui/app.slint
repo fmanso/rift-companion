@@ -10,6 +10,14 @@ export struct IconItem {
     has-icon: bool,
 }
 
+export struct MatchupItem {
+    icon: image,
+    label: string,
+    detail: string,
+    has-icon: bool,
+    highlighted: bool,
+}
+
 component Card inherits Rectangle {
     background: #101e33;
     border-color: #c8aa6e33;
@@ -86,6 +94,67 @@ component ItemRow inherits VerticalLayout {
     }
 }
 
+component MatchupChip inherits VerticalLayout {
+    in property <MatchupItem> item;
+    width: 76px;
+    spacing: 4px;
+    alignment: start;
+
+    Rectangle {
+        width: 50px;
+        height: 50px;
+        x: (parent.width - self.width) / 2;
+        border-radius: 10px;
+        border-width: root.item.highlighted ? 2px : 1px;
+        border-color: root.item.highlighted ? #e05252 : #c8aa6e55;
+        background: root.item.highlighted ? #3a1420 : #0a2a3a;
+        clip: true;
+        if root.item.has-icon: Image {
+            source: root.item.icon;
+            width: parent.width;
+            height: parent.height;
+            image-fit: cover;
+        }
+        if !root.item.has-icon: Text {
+            text: "?";
+            color: #0ac8b9;
+            font-size: 20px;
+            font-weight: 700;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+    Text {
+        text: root.item.label;
+        color: root.item.highlighted ? #ffb3b3 : #d7e3f4;
+        font-size: 10px;
+        font-weight: root.item.highlighted ? 800 : 400;
+        horizontal-alignment: center;
+        wrap: word-wrap;
+    }
+    Text {
+        text: root.item.detail;
+        color: #9db2ce;
+        font-size: 10px;
+        horizontal-alignment: center;
+        wrap: word-wrap;
+    }
+}
+
+component MatchupRow inherits VerticalLayout {
+    in property <string> title;
+    in property <[MatchupItem]> items;
+    spacing: 6px;
+
+    SectionTitle { text: root.title; }
+    if root.items.length == 0: MutedText { text: "Sin datos todavía."; }
+    HorizontalLayout {
+        spacing: 8px;
+        alignment: start;
+        for item in root.items: MatchupChip { item: item; }
+    }
+}
+
 component GoldButton inherits Rectangle {
     in property <string> label;
     in property <bool> enabled: true;
@@ -113,12 +182,14 @@ component GoldButton inherits Rectangle {
 
 component GhostButton inherits Rectangle {
     in property <string> label;
+    in property <bool> enabled: true;
     callback clicked();
     height: 36px;
     border-radius: 10px;
     border-width: 1px;
     border-color: #0ac8b966;
     background: #0ac8b914;
+    opacity: root.enabled ? 1.0 : 0.45;
 
     Text {
         text: root.label;
@@ -129,8 +200,9 @@ component GhostButton inherits Rectangle {
         vertical-alignment: center;
     }
     TouchArea {
+        enabled: root.enabled;
         clicked => { root.clicked(); }
-        mouse-cursor: pointer;
+        mouse-cursor: root.enabled ? pointer : default;
     }
 }
 
@@ -154,6 +226,11 @@ export component AppWindow inherits Window {
     in property <string> source-badge: "";
     in property <string> winrate-label: "";
     in property <string> skill-order-label: "";
+    in property <string> skill-sequence-label: "";
+    in property <string> queue-label: "";
+    in property <bool> unsupported-mode: false;
+    in property <string> unsupported-message: "";
+    in property <bool> has-opgg-url: false;
     in property <string> status-message: "";
     in property <bool> busy: false;
     in property <bool> can-apply: false;
@@ -170,6 +247,9 @@ export component AppWindow inherits Window {
     in property <[IconItem]> starter-items;
     in property <[IconItem]> core-items;
     in property <[IconItem]> situational-items;
+    in property <[MatchupItem]> weak-counters;
+    in property <[MatchupItem]> strong-counters;
+    in property <[MatchupItem]> synergies;
 
     callback champion-selected(string);
     callback role-selected(string);
@@ -177,6 +257,7 @@ export component AppWindow inherits Window {
     callback refresh-clicked();
     callback apply-clicked();
     callback about-clicked();
+    callback open-opgg-clicked();
 
     HorizontalLayout {
         padding: 18px;
@@ -222,6 +303,7 @@ export component AppWindow inherits Window {
                         MutedText { text: root.connection-status; }
                     }
                     if root.phase-label != "": MutedText { text: root.phase-label; }
+                    if root.queue-label != "": MutedText { text: root.queue-label; }
                 }
             }
 
@@ -354,6 +436,35 @@ export component AppWindow inherits Window {
                 }
             }
 
+            if root.unsupported-mode: Rectangle {
+                border-radius: 14px;
+                border-width: 1px;
+                border-color: #e05252;
+                background: #3a1420;
+                HorizontalLayout {
+                    padding: 14px;
+                    spacing: 10px;
+                    Text {
+                        text: "✕";
+                        font-size: 18px;
+                        vertical-alignment: center;
+                    }
+                    VerticalLayout {
+                        spacing: 2px;
+                        Text {
+                            text: root.unsupported-message;
+                            color: #ffb3b3;
+                            font-size: 15px;
+                            font-weight: 800;
+                            wrap: word-wrap;
+                        }
+                        MutedText {
+                            text: "Rift Companion solo funciona en Ranked Solo/Dúo y Flex. En este modo no se piden recomendaciones y Aplicar está desactivado.";
+                        }
+                    }
+                }
+            }
+
             Card {
                 vertical-stretch: 1;
                 ScrollView {
@@ -372,19 +483,38 @@ export component AppWindow inherits Window {
                             spacing: 6px;
                             SectionTitle { text: "ORDEN DE HABILIDADES"; }
                             MutedText {
-                                text: root.skill-order-label == "" ? "Sin datos todavía." : root.skill-order-label;
+                                text: root.skill-order-label == "" ? "Sin datos todavía." : "Prioridad: " + root.skill-order-label;
                                 font-size: 16px;
                                 color: #d7e3f4;
                             }
+                            if root.skill-sequence-label != "": MutedText {
+                                text: "Nivel a nivel: " + root.skill-sequence-label;
+                                font-size: 13px;
+                            }
                         }
+
+                        MatchupRow { title: "DÉBIL CONTRA"; items: root.weak-counters; }
+                        MatchupRow { title: "FUERTE CONTRA"; items: root.strong-counters; }
+                        MatchupRow { title: "MEJORES SINERGIAS"; items: root.synergies; }
                     }
                 }
             }
 
-            GoldButton {
-                label: root.busy ? "Aplicando…" : "Aplicar al cliente";
-                enabled: root.can-apply && !root.busy;
-                clicked => { root.apply-clicked(); }
+            HorizontalLayout {
+                spacing: 12px;
+                GoldButton {
+                    horizontal-stretch: 1;
+                    label: root.busy ? "Aplicando…" : "Aplicar al cliente";
+                    enabled: root.can-apply && !root.busy && !root.unsupported-mode;
+                    clicked => { root.apply-clicked(); }
+                }
+                GhostButton {
+                    width: 170px;
+                    height: 48px;
+                    label: "Ver en OP.GG ↗";
+                    enabled: root.has-opgg-url;
+                    clicked => { root.open-opgg-clicked(); }
+                }
             }
 
             if root.status-message != "": MutedText {

@@ -3981,7 +3981,7 @@ dependencies = [
 
 [[package]]
 name = "rift-companion"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "directories",
  "rift-core",
@@ -3994,7 +3994,7 @@ dependencies = [
 
 [[package]]
 name = "rift-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "reqwest",
  "serde",

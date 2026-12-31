@@ -1,7 +1,8 @@
 use crate::datadragon::{DataDragon, DEFAULT_SHARDS};
 use crate::error::{CoreError, CoreResult};
 use crate::model::{
-    normalize_name, now_unix, ChampionRef, Recommendation, RecommendationSource, Role,
+    normalize_name, now_unix, ChampionRef, CounterEntry, RankedMode, Recommendation,
+    RecommendationSource, Role, SynergyEntry,
 };
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -25,7 +26,7 @@ impl OpggClient {
             http: reqwest::Client::builder()
                 .pool_max_idle_per_host(0)
                 .timeout(Duration::from_secs(20))
-                .user_agent("rift-companion/0.1 (personal use)")
+                .user_agent("rift-companion/0.2 (personal use)")
                 .build()?,
             endpoint: OPGG_MCP_ENDPOINT.to_string(),
             session_id: None,
@@ -106,7 +107,7 @@ impl OpggClient {
             json!({
                 "protocolVersion": "2025-03-26",
                 "capabilities": {},
-                "clientInfo": {"name": "rift-companion", "version": "0.1.0"}
+                "clientInfo": {"name": "rift-companion", "version": "0.2.0"}
             }),
         )
         .await?;
@@ -137,24 +138,14 @@ impl OpggClient {
         &mut self,
         champion: &ChampionRef,
         role: Role,
+        mode: RankedMode,
         dd: &DataDragon,
     ) -> CoreResult<Recommendation> {
         self.ensure_initialized().await?;
         let schema = self.champion_tool_schema().await;
         let position = pick_enum(&schema, "position", role.opgg_candidates());
-        let game_mode = pick_enum(
-            &schema,
-            "game_mode",
-            &[
-                "ranked",
-                "solo_ranked",
-                "ranked_solo",
-                "soloq",
-                "solo",
-                "RANKED",
-                "SOLO_RANKED",
-            ],
-        );
+        // Solo Rankeds: 420 -> "ranked", 440 -> "flex". Nunca otro modo.
+        let game_mode = pick_enum(&schema, "game_mode", &[mode.opgg_game_mode()]);
         let lang = pick_enum(&schema, "lang", &["en_US", "en", "es_ES", "es"]);
 
         let result = self
@@ -168,7 +159,7 @@ impl OpggClient {
                         "game_mode": game_mode,
                         "lang": lang,
                         "desired_output_fields": ["data"],
-                        "client_app": "Rift Companion 0.1",
+                        "client_app": "Rift Companion 0.2",
                         "user_intent": "Show the recommended build for the champion and role selected in champion select"
                     }
                 }),
@@ -193,8 +184,30 @@ impl OpggClient {
                 serde_json::to_string_pretty(&payload).unwrap_or_default()
             );
         }
-        map_opgg_recommendation(&payload, champion, role, dd)
+        let mut rec = map_opgg_recommendation(&payload, champion, role, dd)?;
+        rec.mode = mode;
+        rec.opgg_url = extract_opgg_url(&result);
+        Ok(rec)
     }
+}
+
+/// URL de la página de OP.GG que la respuesta trae en un bloque de texto
+/// aparte: `OP.GG page: https://op.gg/...`.
+pub fn extract_opgg_url(result: &Value) -> Option<String> {
+    let items = result.get("content")?.as_array()?;
+    for item in items {
+        if let Some(text) = item.get("text").and_then(Value::as_str) {
+            for line in text.lines() {
+                if let Some(url) = line.trim().strip_prefix("OP.GG page:") {
+                    let url = url.trim();
+                    if url.starts_with("https://op.gg/") {
+                        return Some(url.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 fn pick_enum(schema: &Option<Value>, property: &str, candidates: &[&str]) -> String {
@@ -446,6 +459,10 @@ struct Found {
     core_items: Vec<i64>,
     situational_items: Vec<i64>,
     skill_order: Vec<String>,
+    skill_sequence: Vec<String>,
+    weak_counters: Vec<CounterEntry>,
+    strong_counters: Vec<CounterEntry>,
+    synergies: Vec<SynergyEntry>,
     primary_style: Option<i64>,
     sub_style: Option<i64>,
     win_rate: Option<(usize, f64)>,
@@ -524,6 +541,22 @@ fn parse_skill_value(value: &Value) -> Vec<String> {
             }
         }
         _ => {}
+    }
+    letters
+}
+
+/// Secuencia completa nivel a nivel, con repeticiones (Q,W,E,W,W,R...).
+fn parse_skill_sequence(value: &Value) -> Vec<String> {
+    let mut letters = Vec::new();
+    if let Some(items) = value.as_array() {
+        for item in items {
+            if let Some(s) = item.as_str() {
+                let letter = s.trim().to_ascii_uppercase();
+                if ["Q", "W", "E", "R"].contains(&letter.as_str()) {
+                    letters.push(letter);
+                }
+            }
+        }
     }
     letters
 }
@@ -699,6 +732,107 @@ fn extract_known_shape(payload: &Value, dd: &DataDragon, found: &mut Found) {
         }
     }
 
+    let parse_counters = |key: &str| -> Vec<CounterEntry> {
+        data.get(key)
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| {
+                        let champion_id = item.get("champion_id")?.as_i64()?;
+                        let win_rate = item.get("my_win_rate")?.as_f64()?;
+                        Some(CounterEntry {
+                            champion_id,
+                            champion_name: item
+                                .get("champion_name")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string(),
+                            play: item.get("play").and_then(Value::as_u64).unwrap_or(0),
+                            win_rate: if win_rate > 1.0 {
+                                win_rate / 100.0
+                            } else {
+                                win_rate
+                            },
+                        })
+                    })
+                    .take(5)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let weak = parse_counters("weak_counters");
+    if !weak.is_empty() {
+        found.weak_counters = weak;
+    }
+    let strong = parse_counters("strong_counters");
+    if !strong.is_empty() {
+        found.strong_counters = strong;
+    }
+
+    if let Some(synergies) = data.get("synergies") {
+        let mut all: Vec<SynergyEntry> = Vec::new();
+        for (key, position) in [
+            ("top", Role::Top),
+            ("mid", Role::Mid),
+            ("jungle", Role::Jungle),
+            ("adc", Role::Adc),
+            ("support", Role::Support),
+        ] {
+            if let Some(items) = synergies.get(key).and_then(Value::as_array) {
+                for item in items {
+                    let (Some(champion_id), Some(win_rate)) = (
+                        item.get("synergy_champion_id").and_then(Value::as_i64),
+                        item.get("win_rate").and_then(Value::as_f64),
+                    ) else {
+                        continue;
+                    };
+                    all.push(SynergyEntry {
+                        champion_id,
+                        champion_name: item
+                            .get("synergy_champion_name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                        position,
+                        play: item.get("play").and_then(Value::as_u64).unwrap_or(0),
+                        win_rate: if win_rate > 1.0 {
+                            win_rate / 100.0
+                        } else {
+                            win_rate
+                        },
+                    });
+                }
+            }
+        }
+        // Muestra razonable primero; si ninguna llega, las de más partidas.
+        let mut reasonable: Vec<SynergyEntry> =
+            all.iter().filter(|e| e.play >= 100).cloned().collect();
+        if reasonable.is_empty() {
+            reasonable = all;
+            reasonable.sort_by_key(|e| std::cmp::Reverse(e.play));
+            reasonable.truncate(5);
+        } else {
+            reasonable.sort_by(|a, b| {
+                b.win_rate
+                    .partial_cmp(&a.win_rate)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(b.play.cmp(&a.play))
+            });
+            reasonable.truncate(5);
+        }
+        if !reasonable.is_empty() {
+            found.synergies = reasonable;
+        }
+    }
+
+    if let Some(order) = data.get("skills").and_then(|v| v.get("order")) {
+        let sequence = parse_skill_sequence(order);
+        if sequence.len() >= 3 {
+            found.skill_sequence = sequence;
+        }
+    }
+
     if let Some(stats) = data.get("summary").and_then(|v| v.get("average_stats")) {
         if let Some(rate) = stats.get("win_rate").and_then(Value::as_f64) {
             found.win_rate = Some((0, if rate > 1.0 { rate / 100.0 } else { rate }));
@@ -814,6 +948,12 @@ pub fn map_opgg_recommendation(
         core_item_ids: found.core_items,
         situational_item_ids: found.situational_items,
         skill_order: found.skill_order,
+        skill_sequence: found.skill_sequence,
+        mode: RankedMode::SoloDuo,
+        weak_counters: found.weak_counters,
+        strong_counters: found.strong_counters,
+        synergies: found.synergies,
+        opgg_url: None,
         fetched_at_unix: now_unix(),
     };
     dd.validate(&rec)?;
@@ -918,7 +1058,10 @@ mod tests {
             name: "Ahri".into(),
         };
         let text = "class LolGetChampionAnalysis: data\n\
-            class Data: summary,core_items,boots,starter_items,fourth_items,summoner_spells,runes,skills,skill_masteries,trends\n\
+            class Data: summary,weak_counters,strong_counters,synergies,core_items,boots,starter_items,fourth_items,summoner_spells,runes,skills,skill_masteries,trends\n\
+            class StrongCounter: champion_id,champion_name,play,win,my_win_rate,counter_win_rate,win_rate\n\
+            class Synergies: top,mid,jungle,adc,support\n\
+            class Synergy: synergy_champion_id,synergy_champion_name,synergy_position,play,win,win_rate\n\
             class Summary: id,average_stats\n\
             class AverageStats: play,win_rate\n\
             class CoreItems: ids,ids_names,play,win,pick_rate\n\
@@ -929,13 +1072,16 @@ mod tests {
             class Win: version,rate\n\
             \n\
             LolGetChampionAnalysis(Data(Summary(103,AverageStats(12345,0.52)),\
+            [StrongCounter(238,\"Zed\",1111,490,0.44,0.56,0.56),StrongCounter(105,\"Fizz\",900,420,0.47,0.53,0.53)],\
+            [StrongCounter(7,\"LeBlanc\",800,470,0.59,0.41,0.59)],\
+            Synergies([],[Synergy(64,\"Lee Sin\",\"JUNGLE\",500,290,0.58)],[Synergy(64,\"Lee Sin\",\"JUNGLE\",600,330,0.55),Synergy(11,\"Master Yi\",\"JUNGLE\",40,30,0.75)],[],[]),\
             CoreItems([6655],[\"Luden's Companion\"],100,55,0.4),\
             CoreItems([3020],[\"Sorcerer's Shoes\"],200,110,0.6),\
             CoreItems([1056],[\"Doran's Ring\"],300,160,0.7),\
             [CoreItems([3089],[\"Rabadon's Deathcap\"],50,30,0.2)],\
             CoreItems([4,12],[4,12],400,210,0.9),\
             Runes(8214,8200,\"Sorcery\",[8214,8226,8210,8237],[\"Summon Aery\",\"Manaflow Band\",\"Transcendence\",\"Scorch\"],8300,\"Inspiration\",[8347,8304],[\"Cosmic Insight\",\"Biscuit Delivery\"],[5005,5008,5001],[5005,5008,5001],500,270,0.5),\
-            Skills([\"Q\",\"W\",\"E\"],10,6,0.5),\
+            Skills([\"Q\",\"W\",\"E\",\"Q\",\"Q\",\"R\",\"Q\"],10,6,0.5),\
             SkillMasteries([\"Q\",\"W\",\"E\"],20,12,0.6,[]),\
             Trends(10,Win(\"16.24\",0.52))))";
         let result = json!({"content": [{"type": "text", "text": text}]});
@@ -954,6 +1100,32 @@ mod tests {
         assert_eq!(rec.skill_order, vec!["Q", "W", "E"]);
         assert_eq!(rec.sample_size, Some(12345));
         assert_eq!(rec.patch.as_deref(), Some("16.24"));
+        assert_eq!(rec.skill_sequence, vec!["Q", "W", "E", "Q", "Q", "R", "Q"]);
+        assert_eq!(rec.weak_counters.len(), 2);
+        assert_eq!(rec.weak_counters[0].champion_name, "Zed");
+        assert!((rec.weak_counters[0].win_rate - 0.44).abs() < 0.001);
+        assert_eq!(rec.strong_counters.len(), 1);
+        assert_eq!(rec.strong_counters[0].champion_id, 7);
+        // Sinergias: muestra >= 100 y ordenadas por winrate; la de 40
+        // partidas con 75% queda fuera por muestra insuficiente.
+        assert_eq!(rec.synergies.len(), 2);
+        assert!((rec.synergies[0].win_rate - 0.58).abs() < 0.001);
+        assert!(rec.synergies.iter().all(|e| e.play >= 100));
+    }
+
+    #[test]
+    fn extracts_opgg_page_url() {
+        let result = json!({"content": [
+            {"type": "text", "text": "class Data: summary\n\nData()"},
+            {"type": "text", "text": "OP.GG page: https://op.gg/lol/champions/warwick/build/jungle?utm_source=opgg_mcp"}
+        ]});
+        assert_eq!(
+            extract_opgg_url(&result).as_deref(),
+            Some("https://op.gg/lol/champions/warwick/build/jungle?utm_source=opgg_mcp")
+        );
+        let evil =
+            json!({"content": [{"type": "text", "text": "OP.GG page: https://example.com/x"}]});
+        assert!(extract_opgg_url(&evil).is_none());
     }
 
     #[test]

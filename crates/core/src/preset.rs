@@ -1,5 +1,5 @@
 use crate::error::CoreResult;
-use crate::model::{now_unix, Recommendation, RecommendationSource, Role};
+use crate::model::{now_unix, RankedMode, Recommendation, RecommendationSource, Role};
 use serde::Deserialize;
 use std::path::Path;
 
@@ -43,6 +43,12 @@ impl Preset {
             core_item_ids: self.core_item_ids.clone(),
             situational_item_ids: self.situational_item_ids.clone(),
             skill_order: self.skill_order.clone(),
+            skill_sequence: Vec::new(),
+            mode: RankedMode::SoloDuo,
+            weak_counters: Vec::new(),
+            strong_counters: Vec::new(),
+            synergies: Vec::new(),
+            opgg_url: None,
             fetched_at_unix: now_unix(),
         }
     }

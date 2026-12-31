@@ -1,7 +1,7 @@
 use crate::cache::RecommendationCache;
 use crate::datadragon::DataDragon;
 use crate::error::{CoreError, CoreResult};
-use crate::model::{ChampionRef, Recommendation, Role};
+use crate::model::{ChampionRef, RankedMode, Recommendation, Role};
 use crate::opgg::OpggClient;
 use crate::preset::{find_preset, Preset};
 use std::future::Future;
@@ -17,6 +17,7 @@ pub trait RecommendationProvider: Send + Sync {
         &self,
         champion: &ChampionRef,
         role: Role,
+        mode: RankedMode,
     ) -> impl Future<Output = CoreResult<Recommendation>> + Send;
 }
 
@@ -47,8 +48,9 @@ impl RecommendationProvider for CompositeProvider {
         &self,
         champion: &ChampionRef,
         role: Role,
+        mode: RankedMode,
     ) -> CoreResult<Recommendation> {
-        if let Some(cached) = self.cache.get_fresh(champion.id, role) {
+        if let Some(cached) = self.cache.get_fresh(champion.id, role, mode) {
             if self.dd.validate(&cached).is_ok() {
                 return Ok(cached);
             }
@@ -56,7 +58,9 @@ impl RecommendationProvider for CompositeProvider {
 
         let live = {
             let mut client = self.opgg.lock().await;
-            client.champion_analysis(champion, role, &self.dd).await
+            client
+                .champion_analysis(champion, role, mode, &self.dd)
+                .await
         };
 
         match live {
@@ -65,12 +69,13 @@ impl RecommendationProvider for CompositeProvider {
                 Ok(rec)
             }
             Err(live_error) => {
-                if let Some(stale) = self.cache.get_any(champion.id, role) {
+                if let Some(stale) = self.cache.get_any(champion.id, role, mode) {
                     if self.dd.validate(&stale).is_ok() {
                         return Ok(stale);
                     }
                 }
-                if let Some(preset) = find_preset(&self.presets, champion.id, role) {
+                if let Some(mut preset) = find_preset(&self.presets, champion.id, role) {
+                    preset.mode = mode;
                     self.dd.validate(&preset)?;
                     return Ok(preset);
                 }

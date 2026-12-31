@@ -1,6 +1,6 @@
 use crate::error::{CoreError, CoreResult};
 use crate::lockfile::Lockfile;
-use crate::model::{ApplyReport, ChampSelectState, Recommendation, Role};
+use crate::model::{ApplyReport, ChampSelectState, QueueInfo, Recommendation, Role};
 use serde_json::{json, Value};
 use std::time::Duration;
 
@@ -73,18 +73,48 @@ impl LcuClient {
         Ok(value.as_str().unwrap_or("None").to_string())
     }
 
+    /// Cola actual según gameflow y, si hace falta, el lobby.
+    /// Devuelve None si el cliente no la expone ahora mismo.
+    pub async fn current_queue(&self) -> Option<QueueInfo> {
+        if let Ok(session) = self
+            .request(reqwest::Method::GET, "/lol-gameflow/v1/session", None)
+            .await
+        {
+            if let Some(queue) = parse_gameflow_queue(&session) {
+                return Some(queue);
+            }
+        }
+        if let Ok(lobby) = self
+            .request(reqwest::Method::GET, "/lol-lobby/v2/lobby", None)
+            .await
+        {
+            if let Some(queue) = parse_lobby_queue(&lobby) {
+                return Some(queue);
+            }
+        }
+        None
+    }
+
     pub async fn champ_select_state(&self) -> CoreResult<ChampSelectState> {
         let phase = self.gameflow_phase().await?;
+        let queue = if crate::model::phase_is_active(&phase) {
+            self.current_queue().await
+        } else {
+            None
+        };
         if phase != "ChampSelect" {
             return Ok(ChampSelectState {
                 phase,
+                queue,
                 ..Default::default()
             });
         }
         let session = self
             .request(reqwest::Method::GET, "/lol-champ-select/v1/session", None)
             .await?;
-        Ok(parse_champ_select_session(&session, phase))
+        let mut state = parse_champ_select_session(&session, phase);
+        state.queue = queue;
+        Ok(state)
     }
 
     /// Aplica runas, hechizos e item set, informando de cada parte.
@@ -284,6 +314,32 @@ fn ban_ids(bans: Option<&Vec<Value>>) -> Vec<i64> {
     .unwrap_or_default()
 }
 
+/// Cola desde la sesión de gameflow: `gameData.queue.{id,name}`.
+pub fn parse_gameflow_queue(session: &Value) -> Option<QueueInfo> {
+    let queue = session.get("gameData")?.get("queue")?;
+    let queue_id = queue.get("id").and_then(Value::as_i64);
+    let name = queue
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .filter(|n| !n.trim().is_empty());
+    if queue_id.is_none() && name.is_none() {
+        return None;
+    }
+    // id 0 sin nombre suele ser "sin cola" en menús, no una personalizada.
+    if queue_id == Some(0) && name.is_none() {
+        return None;
+    }
+    Some(QueueInfo::new(queue_id, name))
+}
+
+/// Cola desde el lobby: `gameConfig.queueId`.
+pub fn parse_lobby_queue(lobby: &Value) -> Option<QueueInfo> {
+    let config = lobby.get("gameConfig")?;
+    let queue_id = config.get("queueId").and_then(Value::as_i64)?;
+    Some(QueueInfo::new(Some(queue_id), None))
+}
+
 /// Parsea la sesión de selección de campeón de la LCU.
 /// En Solo/Dúo los aliados fuera del grupo llegan anonimizados por el
 /// propio cliente; solo se leen campeón y rol propios y picks enemigos.
@@ -319,11 +375,33 @@ pub fn parse_champ_select_session(session: &Value, phase: String) -> ChampSelect
         }
     }
 
+    let enemy_lane_champion_id = if local_role != Role::Unknown {
+        their_team.and_then(|team| {
+            team.iter().find_map(|p| {
+                let role = Role::from_assigned_position(
+                    p.get("assignedPosition")
+                        .and_then(Value::as_str)
+                        .unwrap_or(""),
+                );
+                let champion_id = p.get("championId").and_then(Value::as_i64).unwrap_or(0);
+                if role == local_role && champion_id != 0 {
+                    Some(champion_id)
+                } else {
+                    None
+                }
+            })
+        })
+    } else {
+        None
+    };
+
     let bans = session.get("bans");
     ChampSelectState {
         phase,
+        queue: None,
         local_champion_id,
         local_role,
+        enemy_lane_champion_id,
         enemy_champion_ids: champion_ids(their_team),
         ally_champion_ids: champion_ids(my_team),
         enemy_ban_ids: ban_ids(
@@ -359,6 +437,12 @@ mod tests {
             core_item_ids: vec![6655, 3020],
             situational_item_ids: vec![3089],
             skill_order: vec!["Q".into(), "W".into(), "E".into()],
+            skill_sequence: vec![],
+            mode: crate::model::RankedMode::SoloDuo,
+            weak_counters: vec![],
+            strong_counters: vec![],
+            synergies: vec![],
+            opgg_url: None,
             fetched_at_unix: 0,
         }
     }
@@ -415,5 +499,65 @@ mod tests {
         let blocks = merged[2]["blocks"].as_array().unwrap();
         assert_eq!(blocks.len(), 3);
         assert_eq!(blocks[1]["items"][0]["id"], json!("6655"));
+    }
+    #[test]
+    fn parses_queues_from_gameflow_and_lobby() {
+        let solo = json!({"gameData": {"queue": {"id": 420, "name": "Ranked Solo/Duo"}}});
+        let queue = parse_gameflow_queue(&solo).unwrap();
+        assert_eq!(queue.ranked_mode(), Some(crate::model::RankedMode::SoloDuo));
+
+        let flex = json!({"gameData": {"queue": {"id": 440, "name": "Ranked Flex"}}});
+        assert_eq!(
+            parse_gameflow_queue(&flex).unwrap().ranked_mode(),
+            Some(crate::model::RankedMode::Flex)
+        );
+
+        let aram = json!({"gameData": {"queue": {"id": 450, "name": "ARAM"}}});
+        let queue = parse_gameflow_queue(&aram).unwrap();
+        assert!(!queue.is_ranked());
+        assert_eq!(queue.display_name(), "ARAM");
+
+        let normal = json!({"gameConfig": {"queueId": 400, "mapId": 11}});
+        let queue = parse_lobby_queue(&normal).unwrap();
+        assert!(!queue.is_ranked());
+        assert_eq!(queue.display_name(), "Normal (reclutamiento)");
+
+        // Sin cola en menús: gameflow sin queue o id 0 sin nombre.
+        assert!(parse_gameflow_queue(&json!({"gameData": {}})).is_none());
+        assert!(parse_gameflow_queue(&json!({"gameData": {"queue": {"id": 0}}})).is_none());
+    }
+
+    #[test]
+    fn ranked_gate_blocks_non_ranked_and_allows_manual_outside_game() {
+        use crate::model::{ranked_gate, QueueInfo, RankedGate, RankedMode};
+        let aram = QueueInfo::new(Some(450), Some("ARAM".into()));
+        // En selección ARAM: bloqueado, no se pide recomendación.
+        match ranked_gate("ChampSelect", Some(&aram)) {
+            RankedGate::Blocked(message) => {
+                assert!(message.contains("Solo Rankeds"));
+                assert!(message.contains("ARAM"));
+            }
+            other => panic!("esperado Blocked, fue {other:?}"),
+        }
+        // En sala normal también manda el aviso.
+        let normal = QueueInfo::new(Some(400), None);
+        assert!(matches!(
+            ranked_gate("Lobby", Some(&normal)),
+            RankedGate::Blocked(_)
+        ));
+        // Ranked confirmada: permitido con su modo.
+        let flex = QueueInfo::new(Some(440), None);
+        assert_eq!(
+            ranked_gate("ChampSelect", Some(&flex)),
+            RankedGate::Ranked(RankedMode::Flex)
+        );
+        // Fuera de partida: manual usable aunque la última cola fuera ARAM.
+        assert_eq!(ranked_gate("None", Some(&aram)), RankedGate::Manual);
+        assert_eq!(ranked_gate("EndOfGame", Some(&aram)), RankedGate::Manual);
+        // Selección sin cola confirmable: no se asume ranked.
+        assert!(matches!(
+            ranked_gate("ChampSelect", None),
+            RankedGate::Blocked(_)
+        ));
     }
 }

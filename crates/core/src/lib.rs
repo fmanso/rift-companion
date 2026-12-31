@@ -4,6 +4,7 @@
 
 pub mod cache;
 pub mod datadragon;
+pub mod diag;
 pub mod error;
 pub mod lcu;
 pub mod lockfile;
@@ -13,4 +14,6 @@ pub mod preset;
 pub mod provider;
 
 pub use error::{CoreError, CoreResult};
-pub use model::{ChampSelectState, Recommendation, RecommendationSource, Role};
+pub use model::{
+    ChampSelectState, QueueInfo, RankedGate, RankedMode, Recommendation, RecommendationSource, Role,
+};

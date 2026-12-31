@@ -8,8 +8,13 @@ habilidades, y la aplica al cliente con un clic.
 Sin overlay dentro de la partida, sin lectura de memoria del juego y sin
 telemetría. Es una app personal de código abierto (MIT).
 
-## Qué hace (v0.1)
+## Qué hace (v0.2)
 
+- **Solo Rankeds**: detecta la cola en el cliente (gameflow/lobby). Solo
+  funcionan Ranked Solo/Dúo (420) y Ranked Flex (440), cada una con sus
+  datos y su caché. En cualquier otro modo —ARAM, normal, URF…— la app
+  avisa, no pide recomendaciones y desactiva Aplicar. Fuera de partida, la
+  selección manual sigue usable para probar.
 - **Detección automática**: sigue la fase del cliente y la selección de
   campeón a través de la API local del cliente (LCU), leyendo el `lockfile`
   que el propio cliente genera. Solo se conecta a `127.0.0.1`.
@@ -24,7 +29,15 @@ telemetría. Es una app personal de código abierto (MIT).
   - Item set «Rift Companion» fusionado con los tuyos, que se preservan
     intactos. Si tus sets no se pueden leer, no se sobrescribe nada.
 - **Selección manual** de campeón y rol para probar sin entrar en selección.
+- **Counters y sinergias**: contra quién eres débil/fuerte y con quién
+  rindes mejor, con winrate y muestra; si el enemigo de tu línea está
+  entre los counters, se destaca.
+- **Orden de habilidades** con prioridad y secuencia nivel a nivel, y
+  botón «Ver en OP.GG» a la página de la recomendación.
 - **Picks enemigos visibles** en la selección, tal como los muestra el cliente.
+- **Registro de diagnóstico** local (`rift-companion.log` en el directorio
+  de configuración) con conexión, cola, peticiones y resultados de aplicar.
+  Sin datos sensibles. La ventana recuerda su posición entre sesiones.
 - Iconos y datos estáticos de **Data Dragon**, con caché en disco.
 
 ## Compilar en Windows

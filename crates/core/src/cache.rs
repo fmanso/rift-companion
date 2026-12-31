@@ -1,5 +1,5 @@
 use crate::error::CoreResult;
-use crate::model::{now_unix, Recommendation, RecommendationSource, Role};
+use crate::model::{now_unix, RankedMode, Recommendation, RecommendationSource, Role};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -30,9 +30,12 @@ impl RecommendationCache {
         Self { dir, ttl_secs }
     }
 
-    fn path(&self, champion_id: i64, role: Role) -> PathBuf {
-        self.dir
-            .join(format!("rec-{champion_id}-{}.json", role.slug()))
+    fn path(&self, champion_id: i64, role: Role, mode: RankedMode) -> PathBuf {
+        self.dir.join(format!(
+            "rec-{champion_id}-{}-{}.json",
+            role.slug(),
+            mode.slug()
+        ))
     }
 
     pub fn put(&self, rec: &Recommendation) -> CoreResult<()> {
@@ -42,14 +45,14 @@ impl RecommendationCache {
             recommendation: rec.clone(),
         };
         std::fs::write(
-            self.path(rec.champion_id, rec.role),
+            self.path(rec.champion_id, rec.role, rec.mode),
             serde_json::to_string(&entry)?,
         )?;
         Ok(())
     }
 
-    fn read(&self, champion_id: i64, role: Role) -> Option<CacheEntry> {
-        let content = std::fs::read_to_string(self.path(champion_id, role)).ok()?;
+    fn read(&self, champion_id: i64, role: Role, mode: RankedMode) -> Option<CacheEntry> {
+        let content = std::fs::read_to_string(self.path(champion_id, role, mode)).ok()?;
         serde_json::from_str(&content).ok()
     }
 
@@ -58,8 +61,13 @@ impl RecommendationCache {
     }
 
     /// Recomendación en caché si sigue dentro del TTL.
-    pub fn get_fresh(&self, champion_id: i64, role: Role) -> Option<Recommendation> {
-        let entry = self.read(champion_id, role)?;
+    pub fn get_fresh(
+        &self,
+        champion_id: i64,
+        role: Role,
+        mode: RankedMode,
+    ) -> Option<Recommendation> {
+        let entry = self.read(champion_id, role, mode)?;
         if self.is_fresh(entry.fetched_at_unix, now_unix()) {
             let mut rec = entry.recommendation;
             rec.source = RecommendationSource::Cache;
@@ -71,8 +79,13 @@ impl RecommendationCache {
 
     /// Recomendación en caché aunque haya caducado, etiquetada como tal.
     /// Es la reserva cuando la fuente en vivo no responde.
-    pub fn get_any(&self, champion_id: i64, role: Role) -> Option<Recommendation> {
-        let entry = self.read(champion_id, role)?;
+    pub fn get_any(
+        &self,
+        champion_id: i64,
+        role: Role,
+        mode: RankedMode,
+    ) -> Option<Recommendation> {
+        let entry = self.read(champion_id, role, mode)?;
         let mut rec = entry.recommendation;
         rec.source = if self.is_fresh(entry.fetched_at_unix, now_unix()) {
             RecommendationSource::Cache
@@ -105,6 +118,12 @@ mod tests {
             core_item_ids: vec![6655],
             situational_item_ids: vec![],
             skill_order: vec!["Q".into()],
+            skill_sequence: vec![],
+            mode: crate::model::RankedMode::SoloDuo,
+            weak_counters: vec![],
+            strong_counters: vec![],
+            synergies: vec![],
+            opgg_url: None,
             fetched_at_unix: fetched_at,
         }
     }
@@ -116,18 +135,36 @@ mod tests {
         let now = now_unix();
 
         cache.put(&sample(now)).unwrap();
-        assert!(cache.get_fresh(103, Role::Mid).is_some());
+        assert!(cache
+            .get_fresh(103, Role::Mid, RankedMode::SoloDuo)
+            .is_some());
         assert_eq!(
-            cache.get_any(103, Role::Mid).unwrap().source,
+            cache
+                .get_any(103, Role::Mid, RankedMode::SoloDuo)
+                .unwrap()
+                .source,
             RecommendationSource::Cache
         );
 
         cache.put(&sample(now - 7200)).unwrap();
-        assert!(cache.get_fresh(103, Role::Mid).is_none());
+        assert!(cache
+            .get_fresh(103, Role::Mid, RankedMode::SoloDuo)
+            .is_none());
         assert_eq!(
-            cache.get_any(103, Role::Mid).unwrap().source,
+            cache
+                .get_any(103, Role::Mid, RankedMode::SoloDuo)
+                .unwrap()
+                .source,
             RecommendationSource::StaleCache
         );
+
+        // La caché distingue SoloQ de Flex.
+        cache.put(&sample(now)).unwrap();
+        assert!(cache
+            .get_fresh(103, Role::Mid, RankedMode::SoloDuo)
+            .is_some());
+        assert!(cache.get_fresh(103, Role::Mid, RankedMode::Flex).is_none());
+        assert!(cache.get_any(103, Role::Mid, RankedMode::Flex).is_none());
 
         let _ = std::fs::remove_dir_all(dir);
     }
