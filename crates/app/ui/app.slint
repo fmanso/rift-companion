@@ -2,7 +2,7 @@
 // Tema oscuro azul marino con acentos dorado/teal de inspiración hextech,
 // sin usar ningún asset de Riot: los iconos vienen de Data Dragon.
 
-import { ComboBox, ScrollView, CheckBox } from "std-widgets.slint";
+import { ComboBox, ScrollView, CheckBox, LineEdit, TextEdit } from "std-widgets.slint";
 
 export struct IconItem {
     icon: image,
@@ -239,6 +239,36 @@ export component AppWindow inherits Window {
     in-out property <string> selected-champion-name: "";
     in-out property <string> selected-role-name: "";
 
+    // Ajustes de la API de Riot y colector (v0.3/v0.4)
+    in-out property <bool> show-settings: false;
+    in-out property <bool> show-collector: false;
+    in-out property <string> api-key-input: "";
+    in-out property <string> riot-id-name: "";
+    in-out property <string> riot-id-tag: "";
+    in-out property <string> selected-platform-name: "";
+    in-out property <string> pool-text: "";
+    in-out property <string> selected-tier-name: "";
+    in-out property <string> selected-division-name: "";
+    in-out property <string> selected-collector-mode-name: "";
+    in property <bool> has-api-key: false;
+    in property <string> settings-status: "";
+    in property <string> collector-status: "";
+    in property <string> collector-bracket-label: "";
+    in property <bool> collector-running: false;
+    in property <[string]> platform-names;
+    in property <[string]> tier-names;
+    in property <[string]> division-names;
+    in property <[string]> collector-mode-names;
+
+    // Tarjeta personal, fuente/contraste y postpartida
+    in property <string> personal-text: "";
+    in property <string> source-note: "";
+    in property <bool> has-contrast: false;
+    in property <string> contrast-text: "";
+    in property <string> contrast-button-label: "";
+    in property <bool> show-postgame: false;
+    in property <string> postgame-text: "";
+
     in property <[string]> champion-names;
     in property <[string]> role-names;
     in property <[string]> enemy-picks;
@@ -258,13 +288,29 @@ export component AppWindow inherits Window {
     callback apply-clicked();
     callback about-clicked();
     callback open-opgg-clicked();
+    callback save-api-key-clicked();
+    callback test-connection-clicked();
+    callback delete-api-key-clicked();
+    callback platform-selected(string);
+    callback save-pool-clicked();
+    callback propose-pool-clicked();
+    callback collector-start-clicked();
+    callback collector-stop-clicked();
+    callback tier-selected(string);
+    callback division-selected(string);
+    callback collector-mode-selected(string);
+    callback toggle-contrast-clicked();
+    callback open-settings-clicked();
 
     HorizontalLayout {
         padding: 18px;
         spacing: 16px;
 
-        // Columna izquierda: marca, conexión y selección manual.
-        VerticalLayout {
+        // Columna izquierda: marca, conexión, selección manual, ajustes
+        // de Riot y colector. Con scroll: ya no cabe todo a la vez.
+        ScrollView {
+            width: 316px;
+            VerticalLayout {
             width: 300px;
             spacing: 14px;
             alignment: start;
@@ -339,6 +385,122 @@ export component AppWindow inherits Window {
                 }
             }
 
+            GhostButton {
+                label: root.show-settings ? "Ocultar ajustes de Riot" : "Ajustes de la API de Riot";
+                clicked => { root.show-settings = !root.show-settings; }
+            }
+
+            if root.show-settings: Card {
+                VerticalLayout {
+                    padding: 14px;
+                    spacing: 10px;
+                    SectionTitle { text: "API OFICIAL DE RIOT"; }
+                    MutedText {
+                        text: root.has-api-key
+                            ? "Clave guardada en el almacén de credenciales del sistema."
+                            : "Sin clave: la app funciona como siempre, sin tu capa personal ni colector.";
+                    }
+                    LineEdit {
+                        placeholder-text: "Clave de Riot (RGAPI-…)";
+                        input-type: password;
+                        text <=> root.api-key-input;
+                    }
+                    MutedText { text: "Plataforma (se autodetecta del cliente al probar conexión):"; }
+                    ComboBox {
+                        model: root.platform-names;
+                        current-value <=> root.selected-platform-name;
+                        selected(value) => { root.platform-selected(value); }
+                    }
+                    MutedText { text: "Riot ID manual (respaldo sin cliente abierto):"; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        LineEdit {
+                            horizontal-stretch: 1;
+                            placeholder-text: "Nombre";
+                            text <=> root.riot-id-name;
+                        }
+                        LineEdit {
+                            width: 84px;
+                            placeholder-text: "TAG";
+                            text <=> root.riot-id-tag;
+                        }
+                    }
+                    GhostButton {
+                        label: "Guardar clave";
+                        clicked => { root.save-api-key-clicked(); }
+                    }
+                    GhostButton {
+                        label: "Probar conexión";
+                        clicked => { root.test-connection-clicked(); }
+                    }
+                    if root.has-api-key: GhostButton {
+                        label: "Borrar clave guardada";
+                        clicked => { root.delete-api-key-clicked(); }
+                    }
+                    if root.settings-status != "": MutedText { text: root.settings-status; }
+                }
+            }
+
+            GhostButton {
+                label: root.show-collector ? "Ocultar colector local" : "Colector local (tu pool)";
+                clicked => { root.show-collector = !root.show-collector; }
+            }
+
+            if root.show-collector: Card {
+                VerticalLayout {
+                    padding: 14px;
+                    spacing: 10px;
+                    SectionTitle { text: "COLECTOR LOCAL"; }
+                    MutedText {
+                        text: "Muestrea partidas ranked de tu bracket para tu pool. Solo arranca cuando lo pulsas; todo queda en tu equipo.";
+                    }
+                    MutedText { text: "Tu pool, un campeón por línea (Campeón Rol):"; }
+                    TextEdit {
+                        height: 96px;
+                        text <=> root.pool-text;
+                    }
+                    GhostButton {
+                        label: "Guardar pool";
+                        clicked => { root.save-pool-clicked(); }
+                    }
+                    GhostButton {
+                        label: "Proponer desde mi maestría";
+                        clicked => { root.propose-pool-clicked(); }
+                    }
+                    MutedText { text: root.collector-bracket-label; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        ComboBox {
+                            horizontal-stretch: 1;
+                            model: root.tier-names;
+                            current-value <=> root.selected-tier-name;
+                            selected(value) => { root.tier-selected(value); }
+                        }
+                        ComboBox {
+                            width: 72px;
+                            model: root.division-names;
+                            current-value <=> root.selected-division-name;
+                            selected(value) => { root.division-selected(value); }
+                        }
+                    }
+                    ComboBox {
+                        model: root.collector-mode-names;
+                        current-value <=> root.selected-collector-mode-name;
+                        selected(value) => { root.collector-mode-selected(value); }
+                    }
+                    if !root.collector-running: GoldButton {
+                        height: 40px;
+                        label: "Iniciar colector";
+                        clicked => { root.collector-start-clicked(); }
+                    }
+                    if root.collector-running: GhostButton {
+                        label: "Detener colector";
+                        clicked => { root.collector-stop-clicked(); }
+                    }
+                    if root.collector-status != "": MutedText { text: root.collector-status; }
+                }
+            }
+
             Card {
                 VerticalLayout {
                     padding: 14px;
@@ -358,6 +520,7 @@ export component AppWindow inherits Window {
             GhostButton {
                 label: "Acerca de y atribuciones";
                 clicked => { root.about-clicked(); }
+            }
             }
         }
 
@@ -473,6 +636,44 @@ export component AppWindow inherits Window {
                         spacing: 16px;
                         alignment: start;
 
+                        if root.show-postgame: VerticalLayout {
+                            spacing: 6px;
+                            SectionTitle { text: "TU ÚLTIMA PARTIDA"; }
+                            MutedText {
+                                text: root.postgame-text;
+                                color: #d7e3f4;
+                                font-size: 14px;
+                            }
+                        }
+
+                        VerticalLayout {
+                            spacing: 6px;
+                            SectionTitle { text: "TU PERFIL"; }
+                            MutedText {
+                                text: root.personal-text == "" ? "Configura tu clave de Riot para ver tu rango, tu maestría y tus estadísticas con este campeón." : root.personal-text;
+                                color: #d7e3f4;
+                                font-size: 14px;
+                            }
+                            if !root.has-api-key: GhostButton {
+                                label: "Configurar clave de Riot";
+                                clicked => { root.open-settings-clicked(); }
+                            }
+                        }
+
+                        if root.source-note != "": VerticalLayout {
+                            spacing: 6px;
+                            SectionTitle { text: "FUENTE DE LA RECOMENDACIÓN"; }
+                            MutedText { text: root.source-note; }
+                            if root.has-contrast: MutedText {
+                                text: root.contrast-text;
+                                color: #d7e3f4;
+                            }
+                            if root.has-contrast: GhostButton {
+                                label: root.contrast-button-label;
+                                clicked => { root.toggle-contrast-clicked(); }
+                            }
+                        }
+
                         ItemRow { title: "RUNAS"; items: root.rune-items; }
                         ItemRow { title: "HECHIZOS"; items: root.spell-items; }
                         ItemRow { title: "OBJETOS INICIALES"; items: root.starter-items; }
@@ -549,6 +750,9 @@ export component AppWindow inherits Window {
                 }
                 MutedText {
                     text: "Estadísticas y builds: OP.GG (https://op.gg), consultadas con caché local. Iconos y datos estáticos: Data Dragon de Riot Games.";
+                }
+                MutedText {
+                    text: "Con tu clave personal, la capa personal y el colector usan la API oficial de Riot. La clave se guarda en el almacén de credenciales del sistema y los agregados del colector en una base de datos local; nada de eso sale de tu equipo.";
                 }
                 MutedText {
                     text: "Rift Companion no está afiliada ni respaldada por Riot Games ni por OP.GG. League of Legends es una marca de Riot Games, Inc.";

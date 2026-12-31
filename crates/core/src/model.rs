@@ -25,6 +25,11 @@ impl Role {
         }
     }
 
+    /// Rol desde el `teamPosition` de match-v5 (TOP/JUNGLE/MIDDLE/BOTTOM/UTILITY).
+    pub fn from_team_position(value: &str) -> Self {
+        Self::from_assigned_position(value)
+    }
+
     pub fn label_es(self) -> &'static str {
         match self {
             Self::Top => "Superior",
@@ -227,6 +232,8 @@ pub enum RecommendationSource {
     Cache,
     StaleCache,
     Preset,
+    /// Agregados propios del colector local (API oficial de Riot).
+    Local,
 }
 
 impl RecommendationSource {
@@ -236,7 +243,12 @@ impl RecommendationSource {
             Self::Cache => "Datos: OP.GG (caché)",
             Self::StaleCache => "Datos: OP.GG (caché caducada)",
             Self::Preset => "Preset local",
+            Self::Local => "Datos: local (tu colector)",
         }
+    }
+
+    pub fn is_local(self) -> bool {
+        matches!(self, Self::Local)
     }
 }
 
@@ -293,6 +305,9 @@ pub struct Recommendation {
     /// URL de la página de OP.GG que trae la respuesta, si vino.
     #[serde(default)]
     pub opgg_url: Option<String>,
+    /// Por qué manda esta fuente (regla de tamaño de muestra), si aplica.
+    #[serde(default)]
+    pub source_note: Option<String>,
     pub fetched_at_unix: u64,
 }
 
@@ -369,6 +384,42 @@ impl ApplyReport {
             })
             .collect::<Vec<_>>()
             .join("  ·  ")
+    }
+}
+
+/// Parche "mayor.menor" desde una versión completa: la de Data Dragon
+/// ("16.24.1") o el `gameVersion` de match-v5 ("16.24.613.1234").
+pub fn patch_of_version(version: &str) -> Option<String> {
+    let mut parts = version.trim().split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts.next()?.parse::<u32>().ok()?;
+    Some(format!("{major}.{minor}"))
+}
+
+/// Resumen de tu partida recién terminada (endpoint de fin de partida LCU).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PostGameSummary {
+    pub champion_id: Option<i64>,
+    pub champion_name: String,
+    pub win: Option<bool>,
+    pub kills: i64,
+    pub deaths: i64,
+    pub assists: i64,
+    pub minions: i64,
+    pub neutral_minions: i64,
+    pub damage_to_champions: i64,
+    pub game_length_secs: Option<i64>,
+    pub item_ids: Vec<i64>,
+}
+
+impl PostGameSummary {
+    pub fn cs(&self) -> i64 {
+        self.minions + self.neutral_minions
+    }
+
+    pub fn cs_per_min(&self) -> Option<f64> {
+        let secs = self.game_length_secs.filter(|s| *s > 0)?;
+        Some(self.cs() as f64 / (secs as f64 / 60.0))
     }
 }
 

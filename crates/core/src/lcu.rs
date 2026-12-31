@@ -1,6 +1,8 @@
 use crate::error::{CoreError, CoreResult};
 use crate::lockfile::Lockfile;
-use crate::model::{ApplyReport, ChampSelectState, QueueInfo, Recommendation, Role};
+use crate::model::{
+    ApplyReport, ChampSelectState, PostGameSummary, QueueInfo, Recommendation, Role,
+};
 use serde_json::{json, Value};
 use std::time::Duration;
 
@@ -115,6 +117,44 @@ impl LcuClient {
         let mut state = parse_champ_select_session(&session, phase);
         state.queue = queue;
         Ok(state)
+    }
+
+    /// Invocador actual: Riot ID (gameName+tagLine) y puuid si el
+    /// cliente lo expone. Sirve para no teclear el Riot ID a mano.
+    pub async fn current_summoner(&self) -> CoreResult<CurrentSummoner> {
+        let value = self
+            .request(
+                reqwest::Method::GET,
+                "/lol-summoner/v1/current-summoner",
+                None,
+            )
+            .await?;
+        parse_current_summoner(&value)
+            .ok_or_else(|| CoreError::msg("LCU: invocador actual incompleto"))
+    }
+
+    /// Región que anuncia el cliente (p. ej. "EUW"), para autodetectar
+    /// la plataforma de la API de Riot.
+    pub async fn region(&self) -> Option<String> {
+        let value = self
+            .request(reqwest::Method::GET, "/riotclient/region-locale", None)
+            .await
+            .ok()?;
+        parse_region_locale(&value)
+    }
+
+    /// Resumen de fin de partida. `None` si el endpoint no responde o
+    /// no trae tu fila: se omite la tarjeta sin romper nada.
+    pub async fn end_of_game(&self) -> Option<PostGameSummary> {
+        let value = self
+            .request(
+                reqwest::Method::GET,
+                "/lol-end-of-game/v1/eog-stats-block",
+                None,
+            )
+            .await
+            .ok()?;
+        parse_end_of_game(&value)
     }
 
     /// Aplica runas, hechizos e item set, informando de cada parte.
@@ -233,6 +273,114 @@ impl LcuClient {
         .await?;
         Ok(format!("item set «{ITEM_SET_TITLE}» guardado"))
     }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CurrentSummoner {
+    pub game_name: String,
+    pub tag_line: String,
+    pub puuid: Option<String>,
+    pub summoner_id: Option<i64>,
+}
+
+pub fn parse_current_summoner(value: &Value) -> Option<CurrentSummoner> {
+    let game_name = value
+        .get("gameName")
+        .and_then(Value::as_str)
+        .filter(|name| !name.trim().is_empty())
+        .or_else(|| value.get("displayName").and_then(Value::as_str))?
+        .to_string();
+    Some(CurrentSummoner {
+        game_name,
+        tag_line: value
+            .get("tagLine")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        puuid: value
+            .get("puuid")
+            .and_then(Value::as_str)
+            .filter(|p| !p.is_empty())
+            .map(str::to_string),
+        summoner_id: value.get("summonerId").and_then(Value::as_i64),
+    })
+}
+
+pub fn parse_region_locale(value: &Value) -> Option<String> {
+    value
+        .get("region")
+        .and_then(Value::as_str)
+        .filter(|region| !region.trim().is_empty())
+        .map(|region| region.trim().to_string())
+}
+
+/// Parsea el bloque de estadísticas de fin de partida buscando tu fila
+/// (`isLocalPlayer` o el jugador local del bloque). Tolerante: los
+/// nombres de campo de stats son los del cliente (CHAMPIONS_KILLED…).
+pub fn parse_end_of_game(value: &Value) -> Option<PostGameSummary> {
+    let game_length = value
+        .get("gameLength")
+        .and_then(Value::as_i64)
+        .filter(|secs| *secs > 0);
+    let local_name = value
+        .get("localPlayer")
+        .and_then(|p| {
+            p.get("summonerName")
+                .and_then(Value::as_str)
+                .or_else(|| p.get("gameName").and_then(Value::as_str))
+        })
+        .map(str::to_string);
+
+    let teams = value.get("teams").and_then(Value::as_array)?;
+    let mut found: Option<(&Value, Option<bool>)> = None;
+    for team in teams {
+        let team_win = team.get("isWinningTeam").and_then(Value::as_bool);
+        let Some(players) = team.get("players").and_then(Value::as_array) else {
+            continue;
+        };
+        for player in players {
+            let is_local = player
+                .get("isLocalPlayer")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || local_name.as_deref().is_some_and(|name| {
+                    player.get("summonerName").and_then(Value::as_str) == Some(name)
+                        || player.get("gameName").and_then(Value::as_str) == Some(name)
+                });
+            if is_local {
+                found = Some((player, team_win));
+            }
+        }
+    }
+    let (player, team_win) = found?;
+    let stats = player.get("stats").unwrap_or(player);
+    let stat = |field: &str| stats.get(field).and_then(Value::as_i64).unwrap_or(0);
+    let win = stats
+        .get("WIN")
+        .and_then(Value::as_i64)
+        .map(|v| v != 0)
+        .or(team_win);
+    let item_ids: Vec<i64> = (0..=6)
+        .map(|i| stat(&format!("ITEM{i}")))
+        .filter(|id| *id != 0)
+        .collect();
+    Some(PostGameSummary {
+        champion_id: player.get("championId").and_then(Value::as_i64),
+        champion_name: player
+            .get("championName")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        win,
+        kills: stat("CHAMPIONS_KILLED"),
+        deaths: stat("NUM_DEATHS"),
+        assists: stat("ASSISTS"),
+        minions: stat("MINIONS_KILLED"),
+        neutral_minions: stat("NEUTRAL_MINIONS_KILLED"),
+        damage_to_champions: stat("TOTAL_DAMAGE_DEALT_TO_CHAMPIONS"),
+        game_length_secs: game_length,
+        item_ids,
+    })
 }
 
 pub fn rune_page_payload(rec: &Recommendation) -> Value {
@@ -443,6 +591,7 @@ mod tests {
             strong_counters: vec![],
             synergies: vec![],
             opgg_url: None,
+            source_note: None,
             fetched_at_unix: 0,
         }
     }
@@ -525,6 +674,54 @@ mod tests {
         // Sin cola en menús: gameflow sin queue o id 0 sin nombre.
         assert!(parse_gameflow_queue(&json!({"gameData": {}})).is_none());
         assert!(parse_gameflow_queue(&json!({"gameData": {"queue": {"id": 0}}})).is_none());
+    }
+
+    #[test]
+    fn parses_current_summoner_and_region() {
+        let summoner = parse_current_summoner(&json!({
+            "gameName": "Jugador", "tagLine": "EUW", "puuid": "abc",
+            "summonerId": 123, "displayName": "Jugador"
+        }))
+        .unwrap();
+        assert_eq!(summoner.game_name, "Jugador");
+        assert_eq!(summoner.tag_line, "EUW");
+        assert_eq!(summoner.puuid.as_deref(), Some("abc"));
+
+        let region = parse_region_locale(&json!({"region": "EUW", "locale": "es_ES"}));
+        assert_eq!(region.as_deref(), Some("EUW"));
+        assert!(parse_region_locale(&json!({})).is_none());
+    }
+
+    #[test]
+    fn parses_end_of_game_local_player() {
+        let summary = parse_end_of_game(&json!({
+            "gameLength": 1800,
+            "localPlayer": {"summonerName": "Jugador"},
+            "teams": [
+                {"teamId": 100, "isWinningTeam": true, "players": [
+                    {"summonerName": "Otro", "championId": 103, "stats": {"CHAMPIONS_KILLED": 2}},
+                    {"summonerName": "Jugador", "championId": 19, "championName": "Warwick",
+                     "stats": {
+                        "WIN": 1, "CHAMPIONS_KILLED": 8, "NUM_DEATHS": 3, "ASSISTS": 11,
+                        "MINIONS_KILLED": 40, "NEUTRAL_MINIONS_KILLED": 160,
+                        "TOTAL_DAMAGE_DEALT_TO_CHAMPIONS": 21000,
+                        "ITEM0": 6631, "ITEM1": 3153, "ITEM2": 0, "ITEM6": 3364
+                     }}
+                ]},
+                {"teamId": 200, "isWinningTeam": false, "players": []}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(summary.champion_id, Some(19));
+        assert_eq!(summary.win, Some(true));
+        assert_eq!(summary.kills, 8);
+        assert_eq!(summary.cs(), 200);
+        assert!((summary.cs_per_min().unwrap() - 200.0 / 30.0).abs() < 0.01);
+        assert_eq!(summary.item_ids, vec![6631, 3153, 3364]);
+
+        // Sin tu fila no hay resumen (la tarjeta se omite).
+        assert!(parse_end_of_game(&json!({"teams": []})).is_none());
+        assert!(parse_end_of_game(&json!({})).is_none());
     }
 
     #[test]

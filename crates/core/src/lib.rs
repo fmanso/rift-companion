@@ -1,8 +1,12 @@
 //! Núcleo de Rift Companion, sin interfaz: integración con el cliente
-//! de League (LCU), Data Dragon, proveedor OP.GG vía MCP, caché y presets.
+//! de League (LCU), Data Dragon, proveedor OP.GG vía MCP, API oficial
+//! de Riot, colector local con SQLite, caché, presets y ajustes.
 //! Todo lo de aquí es testeable sin UI y sin el cliente abierto.
 
+#![recursion_limit = "256"]
+
 pub mod cache;
+pub mod collector;
 pub mod datadragon;
 pub mod diag;
 pub mod error;
@@ -12,6 +16,11 @@ pub mod model;
 pub mod opgg;
 pub mod preset;
 pub mod provider;
+pub mod ratelimit;
+pub mod riot;
+pub mod secrets;
+pub mod settings;
+pub mod store;
 
 pub use error::{CoreError, CoreResult};
 pub use model::{

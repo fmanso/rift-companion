@@ -124,6 +124,7 @@ mod tests {
             strong_counters: vec![],
             synergies: vec![],
             opgg_url: None,
+            source_note: None,
             fetched_at_unix: fetched_at,
         }
     }

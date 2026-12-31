@@ -954,6 +954,7 @@ pub fn map_opgg_recommendation(
         strong_counters: found.strong_counters,
         synergies: found.synergies,
         opgg_url: None,
+        source_note: None,
         fetched_at_unix: now_unix(),
     };
     dd.validate(&rec)?;

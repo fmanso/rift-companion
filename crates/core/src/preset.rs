@@ -49,6 +49,7 @@ impl Preset {
             strong_counters: Vec::new(),
             synergies: Vec::new(),
             opgg_url: None,
+            source_note: None,
             fetched_at_unix: now_unix(),
         }
     }

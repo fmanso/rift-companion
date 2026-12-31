@@ -1,24 +1,98 @@
 use crate::cache::RecommendationCache;
 use crate::datadragon::DataDragon;
 use crate::error::{CoreError, CoreResult};
-use crate::model::{ChampionRef, RankedMode, Recommendation, Role};
+use crate::model::{patch_of_version, ChampionRef, RankedMode, Recommendation, Role};
 use crate::opgg::OpggClient;
 use crate::preset::{find_preset, Preset};
+use crate::store::Store;
 use std::future::Future;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
-/// Fuente de recomendaciones. Hoy: OP.GG + caché + presets.
-/// Mañana el colector con la API de Riot implementará este mismo trait
-/// y podrá mandar sobre OP.GG cuando su muestra local sea suficiente,
-/// sin tocar la interfaz ni la integración con el cliente.
+/// Muestra local mínima para que el colector mande sobre OP.GG.
+pub const LOCAL_MAIN_MIN_SAMPLE: u64 = 500;
+
+/// Recomendación principal y, si existe, la de la otra fuente como
+/// contraste etiquetado. Nunca se promedian fuentes: cada una conserva
+/// su parche y su tamaño de muestra.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecommendationBundle {
+    pub main: Recommendation,
+    pub contrast: Option<Recommendation>,
+    /// Por qué manda la principal (regla de tamaño de muestra).
+    pub decision_note: String,
+}
+
+/// Fuente de recomendaciones: OP.GG + caché + presets y, cuando el
+/// colector local tiene muestra, los agregados propios de la API de Riot.
 pub trait RecommendationProvider: Send + Sync {
     fn recommendation(
         &self,
         champion: &ChampionRef,
         role: Role,
         mode: RankedMode,
-    ) -> impl Future<Output = CoreResult<Recommendation>> + Send;
+    ) -> impl Future<Output = CoreResult<RecommendationBundle>> + Send;
+}
+
+/// Regla de fuente acordada, pura y testeable:
+/// - muestra local ≥ 500: manda local, OP.GG como contraste;
+/// - muestra local menor (pero existente): manda OP.GG y la local
+///   queda como nota/contraste etiquetado con su n;
+/// - sin local: manda OP.GG; sin OP.GG: manda lo que haya.
+pub fn choose_bundle(
+    local: Option<Recommendation>,
+    opgg: Option<Recommendation>,
+) -> Option<RecommendationBundle> {
+    match (local, opgg) {
+        (Some(local), Some(opgg)) => {
+            let n = local.sample_size.unwrap_or(0);
+            if n >= LOCAL_MAIN_MIN_SAMPLE {
+                let note = format!(
+                    "Manda tu colector local: n={n} ≥ {LOCAL_MAIN_MIN_SAMPLE} en este \
+                     parche. OP.GG queda como contraste, sin mezclar poblaciones."
+                );
+                Some(RecommendationBundle {
+                    main: with_note(local, &note),
+                    contrast: Some(opgg),
+                    decision_note: note,
+                })
+            } else {
+                let note = format!(
+                    "Manda OP.GG: tu muestra local aún es n={n} (< {LOCAL_MAIN_MIN_SAMPLE}). \
+                     La local se muestra como contraste etiquetado."
+                );
+                Some(RecommendationBundle {
+                    main: with_note(opgg, &note),
+                    contrast: Some(local),
+                    decision_note: note,
+                })
+            }
+        }
+        (Some(local), None) => {
+            let n = local.sample_size.unwrap_or(0);
+            let note = format!(
+                "Solo hay recomendación local (n={n}); OP.GG no respondió o no tiene datos."
+            );
+            Some(RecommendationBundle {
+                main: with_note(local, &note),
+                contrast: None,
+                decision_note: note,
+            })
+        }
+        (None, Some(opgg)) => Some(RecommendationBundle {
+            main: opgg,
+            contrast: None,
+            decision_note: "Sin muestra local todavía: manda OP.GG. Pon en marcha el \
+                            colector para construir tu propia muestra."
+                .to_string(),
+        }),
+        (None, None) => None,
+    }
+}
+
+fn with_note(mut rec: Recommendation, note: &str) -> Recommendation {
+    rec.source_note = Some(note.to_string());
+    rec
 }
 
 pub struct CompositeProvider {
@@ -26,6 +100,7 @@ pub struct CompositeProvider {
     cache: RecommendationCache,
     presets: Vec<Preset>,
     dd: Arc<DataDragon>,
+    store: Option<Arc<Store>>,
 }
 
 impl CompositeProvider {
@@ -39,12 +114,45 @@ impl CompositeProvider {
             cache,
             presets,
             dd,
+            store: None,
         })
     }
-}
 
-impl RecommendationProvider for CompositeProvider {
-    async fn recommendation(
+    pub fn with_store(mut self, store: Arc<Store>) -> Self {
+        self.store = Some(store);
+        self
+    }
+
+    /// Recomendación local desde los agregados del colector, si hay
+    /// almacén y muestra para el parche actual.
+    fn local_recommendation(
+        &self,
+        champion: &ChampionRef,
+        role: Role,
+        mode: RankedMode,
+    ) -> Option<Recommendation> {
+        let store = self.store.as_ref()?;
+        let patch = patch_of_version(&self.dd.version)?;
+        let aggregate = store.aggregate(champion.id, role, mode, &patch);
+        let dd = self.dd.clone();
+        let rec = aggregate.to_recommendation(
+            champion.id,
+            &champion.name,
+            role,
+            mode,
+            &patch,
+            move |id| {
+                dd.champion(id)
+                    .map(|c| c.name.clone())
+                    .unwrap_or_else(|| format!("Campeón {id}"))
+            },
+        )?;
+        // Si algún ID ya no existe en este parche, no se ofrece.
+        self.dd.validate(&rec).ok()?;
+        Some(rec)
+    }
+
+    async fn opgg_recommendation(
         &self,
         champion: &ChampionRef,
         role: Role,
@@ -86,5 +194,102 @@ impl RecommendationProvider for CompositeProvider {
                 )))
             }
         }
+    }
+}
+
+impl RecommendationProvider for CompositeProvider {
+    async fn recommendation(
+        &self,
+        champion: &ChampionRef,
+        role: Role,
+        mode: RankedMode,
+    ) -> CoreResult<RecommendationBundle> {
+        let local = self.local_recommendation(champion, role, mode);
+        // Con muestra local amplia no hace falta gastar la llamada a
+        // OP.GG si la caché fresca ya da el contraste.
+        let opgg = match self.opgg_recommendation(champion, role, mode).await {
+            Ok(rec) => Some(rec),
+            Err(error) => {
+                if local.is_none() {
+                    return Err(error);
+                }
+                None
+            }
+        };
+        choose_bundle(local, opgg)
+            .ok_or_else(|| CoreError::msg(format!("sin recomendación para {}", champion.name)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::RecommendationSource;
+
+    fn rec(source: RecommendationSource, sample: u64) -> Recommendation {
+        Recommendation {
+            champion_id: 19,
+            champion_name: "Warwick".into(),
+            role: Role::Jungle,
+            source,
+            patch: Some("16.24".into()),
+            win_rate: Some(0.52),
+            sample_size: Some(sample),
+            primary_style_id: 8000,
+            sub_style_id: 8200,
+            rune_ids: vec![8008, 9111, 9104, 8299, 8232, 8234, 5005, 5008, 5001],
+            spell_ids: vec![4, 11],
+            starter_item_ids: vec![1102],
+            core_item_ids: vec![6631],
+            situational_item_ids: vec![],
+            skill_order: vec!["W".into(), "Q".into(), "E".into()],
+            skill_sequence: vec![],
+            mode: RankedMode::SoloDuo,
+            weak_counters: vec![],
+            strong_counters: vec![],
+            synergies: vec![],
+            opgg_url: None,
+            source_note: None,
+            fetched_at_unix: 0,
+        }
+    }
+
+    #[test]
+    fn local_wins_at_or_above_500_sample() {
+        let bundle = choose_bundle(
+            Some(rec(RecommendationSource::Local, 500)),
+            Some(rec(RecommendationSource::Opgg, 173_535)),
+        )
+        .unwrap();
+        assert_eq!(bundle.main.source, RecommendationSource::Local);
+        assert_eq!(bundle.contrast.unwrap().source, RecommendationSource::Opgg);
+        assert!(bundle.decision_note.contains("n=500"));
+    }
+
+    #[test]
+    fn opgg_wins_below_500_with_local_as_contrast() {
+        let bundle = choose_bundle(
+            Some(rec(RecommendationSource::Local, 499)),
+            Some(rec(RecommendationSource::Opgg, 173_535)),
+        )
+        .unwrap();
+        assert_eq!(bundle.main.source, RecommendationSource::Opgg);
+        let contrast = bundle.contrast.unwrap();
+        assert_eq!(contrast.source, RecommendationSource::Local);
+        assert_eq!(contrast.sample_size, Some(499));
+        assert!(bundle.decision_note.contains("n=499"));
+    }
+
+    #[test]
+    fn single_source_cases() {
+        let bundle = choose_bundle(Some(rec(RecommendationSource::Local, 12)), None).unwrap();
+        assert_eq!(bundle.main.source, RecommendationSource::Local);
+        assert!(bundle.contrast.is_none());
+
+        let bundle = choose_bundle(None, Some(rec(RecommendationSource::Opgg, 1000))).unwrap();
+        assert_eq!(bundle.main.source, RecommendationSource::Opgg);
+        assert!(bundle.decision_note.contains("Sin muestra local"));
+
+        assert!(choose_bundle(None, None).is_none());
     }
 }

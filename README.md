@@ -8,7 +8,7 @@ habilidades, y la aplica al cliente con un clic.
 Sin overlay dentro de la partida, sin lectura de memoria del juego y sin
 telemetría. Es una app personal de código abierto (MIT).
 
-## Qué hace (v0.2)
+## Qué hace (v0.4)
 
 - **Solo Rankeds**: detecta la cola en el cliente (gameflow/lobby). Solo
   funcionan Ranked Solo/Dúo (420) y Ranked Flex (440), cada una con sus
@@ -39,6 +39,19 @@ telemetría. Es una app personal de código abierto (MIT).
   de configuración) con conexión, cola, peticiones y resultados de aplicar.
   Sin datos sensibles. La ventana recuerda su posición entre sesiones.
 - Iconos y datos estáticos de **Data Dragon**, con caché en disco.
+- **Tu capa personal (v0.3, opcional)**: con tu clave de la API oficial de
+  Riot, la tarjeta «Tu perfil» muestra tu rango en el modo actual, tu
+  maestría con el campeón elegido y tus estadísticas recientes con él
+  (partidas, winrate, KDA, CS/min de tus últimas 30 partidas de la cola).
+  Al terminar una partida, resumen postpartida con tu build final frente a
+  la recomendada. Sin clave, la app funciona igual que antes y no hace
+  ninguna llamada a Riot.
+- **Colector local (v0.4, opcional)**: muestrea partidas ranked de tu
+  bracket para tu pool de campeones y construye agregados propios (runas,
+  hechizos, objetos, orden de habilidades, matchups). Con muestra local
+  ≥ 500 partidas campeón/rol/parche/modo, la recomendación local manda y
+  OP.GG queda como contraste etiquetado; con menos, manda OP.GG y la local
+  se muestra como contraste con su n. Nunca se promedian fuentes.
 
 ## Compilar en Windows
 
@@ -68,6 +81,49 @@ También puedes descargar el `.exe` que genera la CI de GitHub Actions
 Si tu instalación de League está en una ruta no habitual, apunta la variable
 de entorno `RIFT_COMPANION_LOCKFILE` al `lockfile` de tu cliente.
 
+### Tu clave de Riot y el colector local (v0.3/v0.4)
+
+La capa personal y el colector usan la **API oficial de Riot** con tu
+propia clave. Sin clave, la app no hace ninguna llamada a Riot y funciona
+como en la v0.2.
+
+1. Consigue una clave en
+   [developer.riotgames.com](https://developer.riotgames.com): la clave de
+   desarrollo caduca a las **24 horas** (habrá que regenerarla a diario);
+   para uso continuado registra una **clave personal** en el portal, que
+   no caduca así. Los límites de una clave personal son 20 peticiones/s y
+   100 cada 2 minutos; la app se autorregula con margen (18/s y 90/2 min)
+   y respeta los `Retry-After` de Riot.
+2. En **Ajustes de la API de Riot**, pega la clave y pulsa **Probar
+   conexión**. Si el cliente de League está abierto, la región y tu Riot
+   ID se autodetectan desde él; si no, elige plataforma y escribe tu Riot
+   ID a mano como respaldo. Si la conexión funciona, la clave se guarda en
+   el **almacén de credenciales del sistema** (Credential Manager en
+   Windows, Keychain en macOS, Secret Service en Linux), nunca en archivos
+   de la app ni en el log. Puedes borrarla desde los mismos ajustes.
+3. En **Colector local**, define tu pool (un «Campeón Rol» por línea, o
+   «Proponer desde mi maestría» y ajusta) y pulsa **Iniciar colector**.
+   Nunca arranca solo. Muestrea semillas de tu tier/división (tu rango
+   real si hay perfil; si no, el respaldo manual de los selectores), pide
+   sus partidas recientes de la cola elegida y procesa las del parche
+   actual, con timeline solo si juega un campeón de tu pool. Puedes
+   detenerlo cuando quieras: lo muestreado queda en una base de datos
+   SQLite local y al reanudar no se reprocesa nada. Una tanda procesa
+   hasta 200 partidas nuevas; con el ritmo de la clave personal eso lleva
+   del orden de diez minutos. Para llegar a n=500 en un campeón de la
+   pool harán falta varias tandas repartidas en días (las semillas no se
+   reescanean antes de 6 horas).
+4. La regla de fuente es fija y visible en la interfaz: muestra local
+   ≥ 500 → manda tu colector (etiquetado «Local · parche X · n=…») y OP.GG
+   queda como contraste; muestra menor → manda OP.GG y la local se enseña
+   como contraste con su n. Puedes ver la otra y aplicarla con el botón de
+   contraste. Las builds locales se eligen por popularidad con winrate
+   ajustado (shrinkage), no por winrate crudo.
+
+Todo lo del colector queda en tu equipo: la base de datos guarda
+observaciones de partida (campeón, rol, victoria, runas, hechizos,
+objetos, rival de línea), sin nombres ni PUUIDs de otros jugadores.
+
 ### Presets locales
 
 La primera vez se crea `presets.json` en el directorio de configuración de la
@@ -78,14 +134,16 @@ de Data Dragon.
 
 ## Privacidad
 
-- Sin telemetría ni cuentas. La app solo habla con tres destinos: tu cliente
-  de League en `127.0.0.1`, el MCP de OP.GG para pedir la recomendación y
-  Data Dragon para iconos y datos estáticos.
+- Sin telemetría ni cuentas. La app solo habla con estos destinos: tu
+  cliente de League en `127.0.0.1`, el MCP de OP.GG para pedir la
+  recomendación, Data Dragon para iconos y datos estáticos y, solo si
+  configuras tu clave, la API oficial de Riot (`*.api.riotgames.com`).
 - La contraseña del `lockfile` se usa en memoria contra loopback y nunca se
   guarda ni se envía fuera.
-- Ninguna clave va en el repositorio. Cuando llegue el colector con la API de
-  Riot, cada usuario usará su propia clave personal, guardada solo en su
-  equipo.
+- Ninguna clave va en el repositorio ni en archivos de la app: tu clave de
+  Riot vive en el almacén de credenciales del sistema y solo viaja en la
+  cabecera `X-Riot-Token` hacia Riot. Los agregados del colector quedan en
+  una base de datos SQLite local, sin nombres ni PUUIDs de otros jugadores.
 - En Solo/Dúo, los aliados fuera de tu grupo llegan anonimizados por el
   propio cliente y la app no intenta identificarlos.
 
@@ -94,22 +152,21 @@ de Data Dragon.
 Workspace de Cargo con dos crates:
 
 - `crates/core` (`rift-core`): lógica testeable sin interfaz — LCU, Data
-  Dragon, cliente MCP de OP.GG con mapeador tolerante, caché y presets. La
-  recomendación es un tipo normalizado detrás del trait
-  `RecommendationProvider`, preparado para añadir el colector de Riot sin
-  tocar la UI.
+  Dragon, cliente MCP de OP.GG con mapeador tolerante, cliente de la API
+  oficial de Riot con limitador de ritmo, colector local con almacén
+  SQLite, caché, presets y ajustes. La recomendación es un tipo normalizado
+  detrás del trait `RecommendationProvider`; el proveedor compuesto aplica
+  la regla de fuente (local ≥ 500 manda, si no OP.GG) y devuelve la otra
+  como contraste etiquetado.
 - `crates/app` (`rift-companion`): binario con la interfaz Slint, polling del
   cliente cada segundo y aplicación con un clic.
 
 ## Roadmap
 
-- Colector con la API oficial de Riot: muestreo de partidas de tu bracket
-  para tu pool de campeones, que irá tomando el relevo de OP.GG cuando la
-  muestra local sea suficiente (comparación de fuentes etiquetada, sin
-  mezclar poblaciones).
-- Estadísticas personales e historial por campeón.
-- Counters y sinergias en la selección, con la muestra siempre visible.
-- Estadísticas postpartida.
+- Counters y sinergias locales cuando el colector acumule matchups
+  suficientes (los counters locales ya salen con n≥30 por matchup).
+- Sinergias locales y orden de compra completo en el item set.
+- Historial personal más amplio y evolución por parche.
 
 ## Atribuciones y aviso legal
 
@@ -117,7 +174,8 @@ Workspace de Cargo con dos crates:
   royalty-free para aplicaciones de escritorio.
 - Estadísticas y builds: [OP.GG](https://op.gg), consultadas mediante su
   servidor MCP con caché local y atribución en la interfaz.
-- Iconos y datos estáticos: Data Dragon de Riot Games.
+- Iconos y datos estáticos: Data Dragon de Riot Games. La capa personal y
+  el colector usan la API oficial de Riot con tu propia clave.
 
 Rift Companion no está afiliada ni respaldada por Riot Games ni por OP.GG.
 League of Legends es una marca de Riot Games, Inc. La API local del cliente
