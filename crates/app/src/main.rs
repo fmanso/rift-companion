@@ -1539,6 +1539,9 @@ fn ensure_patch_notes(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
     let pool_keys: Vec<String> = {
         let guard = ctx.state.lock().unwrap();
         if guard.patch_snapshots.is_some() {
+            // Soltar el mutex antes de pintar: paint_* vuelve a bloquearlo
+            // y el hilo se quedaría esperando a sí mismo (app congelada).
+            drop(guard);
             paint_patch_notes(ctx, weak);
             return;
         }
@@ -2398,6 +2401,7 @@ fn ensure_meta(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
     let (role, provider, pool_ids) = {
         let mut guard = ctx.state.lock().unwrap();
         if guard.meta_loading || guard.provider.is_none() {
+            drop(guard);
             paint_meta(ctx, weak);
             return;
         }
@@ -2553,6 +2557,7 @@ fn ensure_pro_pool(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
     let (pool, dd) = {
         let mut guard = ctx.state.lock().unwrap();
         if guard.pro_loading || guard.dd.is_none() || guard.settings.pool.is_empty() {
+            drop(guard);
             paint_pro(ctx, weak);
             return;
         }
