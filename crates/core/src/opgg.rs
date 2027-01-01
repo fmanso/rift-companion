@@ -23,13 +23,19 @@ pub struct OpggClient {
 
 impl OpggClient {
     pub fn new() -> CoreResult<Self> {
+        Self::with_endpoint(OPGG_MCP_ENDPOINT.to_string())
+    }
+
+    /// Cliente contra otro endpoint MCP (tests de degradación con un
+    /// endpoint muerto; la app usa siempre [`OPGG_MCP_ENDPOINT`]).
+    pub fn with_endpoint(endpoint: String) -> CoreResult<Self> {
         Ok(Self {
             http: reqwest::Client::builder()
                 .pool_max_idle_per_host(0)
                 .timeout(Duration::from_secs(20))
                 .user_agent("rift-companion/0.9 (personal use)")
                 .build()?,
-            endpoint: OPGG_MCP_ENDPOINT.to_string(),
+            endpoint,
             session_id: None,
             next_id: 1,
             initialized: false,
@@ -1205,5 +1211,53 @@ mod tests {
         };
         let payload = json!({"data": {"summary": {"win_rate": 50.0}}});
         assert!(map_opgg_recommendation(&payload, &champion, Role::Mid, &dd).is_err());
+    }
+
+    #[test]
+    fn chaos_empty_and_garbage_mcp_bodies_error_clearly() {
+        for body in [
+            "",
+            "   \n  ",
+            "basura sin json",
+            "<html><body>502 Bad Gateway</body></html>",
+            "data: no-es-json\n\n",
+            "event: message\ndata: [DONE]\n\n",
+        ] {
+            let error = parse_mcp_body(body).unwrap_err().to_string();
+            assert!(
+                error.contains("no reconocida"),
+                "cuerpo {body:?} -> {error}"
+            );
+        }
+        // JSON empezado pero roto: error, no panic ni vacío.
+        assert!(parse_mcp_body("{\"jsonrpc\":").is_err());
+    }
+
+    #[test]
+    fn chaos_changed_payload_format_errors_instead_of_guessing() {
+        // OP.GG renombra las claves: sin página de runas reconocible
+        // se devuelve error claro (el proveedor caerá a caché/preset),
+        // nunca una recomendación inventada.
+        let dd = dd_fixture();
+        let champion = ChampionRef {
+            id: 103,
+            key: "Ahri".into(),
+            name: "Ahri".into(),
+        };
+        for payload in [
+            json!({"data": {"summary": {"win_rate": 52.0, "games": 1000},
+                            "perks": {"primary": "Sorcery"},
+                            "items": [6655, 3020]}}),
+            json!({"resultado": {"campeon": "Ahri", "victorias": 0.52}}),
+            json!({}),
+            json!(null),
+            json!([1, 2, 3]),
+            json!("texto suelto"),
+        ] {
+            let error = map_opgg_recommendation(&payload, &champion, Role::Mid, &dd)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("OP.GG"), "{payload} -> {error}");
+        }
     }
 }

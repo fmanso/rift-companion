@@ -307,6 +307,29 @@ mod tests {
     }
 
     #[test]
+    fn chaos_empty_or_changed_payload_is_none_not_panic() {
+        let dd = dd_fixture();
+        for payload in [
+            json!({}),
+            json!(null),
+            json!({"data": null}),
+            json!({"data": {"positions": {}}}),
+            json!({"data": {"positions": {"jungle": []}}}),
+            // Formato cambiado: claves renombradas, sin campeones.
+            json!({"resultado": {"carril": "jungla", "lista": [{"nombre": "Warwick"}]}}),
+            json!({"data": {"positions": {"jungle": [{"nombre": "Warwick", "nivel": 1}]}}}),
+            json!({"data": {"positions": {"jungle": [{"champion": "Inventado"}]}}}),
+            json!("texto suelto"),
+            json!([1, 2, 3]),
+        ] {
+            assert!(
+                parse_lane_meta(&payload, Role::Jungle, Some("26.24".into()), &dd).is_none(),
+                "payload: {payload}"
+            );
+        }
+    }
+
+    #[test]
     fn meta_cache_round_trip() {
         let dir = std::env::temp_dir().join(format!("rift-meta-test-{}", std::process::id()));
         let cache = MetaCache::new(dir.clone());

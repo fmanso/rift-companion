@@ -3,6 +3,14 @@ name: Release
 # Publicar una versión: subir la versión en los Cargo.toml, commitear y
 # empujar una etiqueta vX.Y.Z que coincida con ella. Este workflow
 # compila en Windows, empaqueta el .exe y crea la release en GitHub.
+#
+# Firma (opcional, ver docs/signing.md): si están definidas las
+# variables del repo SIGNPATH_ORGANIZATION_ID, SIGNPATH_PROJECT_SLUG y
+# SIGNPATH_SIGNING_POLICY_SLUG (y el secreto SIGNPATH_API_TOKEN), el
+# .exe se firma con SignPath antes de empaquetarlo y la release espera
+# la aprobación manual en SignPath. Si falta alguna variable, los
+# pasos de firma se saltan y la release se publica sin firmar, igual
+# que antes, avisándolo en el log y en las notas.
 on:
   push:
     tags:
@@ -10,6 +18,9 @@ on:
 
 permissions:
   contents: write
+  # La acción de SignPath lee los datos del job y descarga el
+  # artefacto sin firmar con el token de GitHub.
+  actions: read
 
 concurrency:
   group: release-${{ github.ref }}
@@ -44,11 +55,67 @@ jobs:
       - name: Build release
         run: cargo build --release -p rift-companion
 
-      - name: Empaquetar el ejecutable
+      - name: Avisar si la firma no está configurada
+        if: ${{ vars.SIGNPATH_ORGANIZATION_ID == '' || vars.SIGNPATH_PROJECT_SLUG == '' || vars.SIGNPATH_SIGNING_POLICY_SLUG == '' }}
         shell: pwsh
         run: |
+          Write-Host "::notice::SignPath no está configurado (faltan variables SIGNPATH_* del repo): esta release se publica SIN FIRMAR. Alta y pasos en docs/signing.md."
+
+      # upload-artifact empaqueta el .exe en un zip, así que la
+      # configuración de artefacto por defecto del proyecto en
+      # SignPath debe ser de tipo zip-file conteniendo
+      # rift-companion.exe en la raíz (XML exacto en docs/signing.md).
+      # Por eso no se pasa artifact-configuration-slug: se usa la
+      # configuración por defecto del proyecto.
+      - name: Subir el ejecutable sin firmar como artefacto
+        id: upload-unsigned
+        if: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' && vars.SIGNPATH_PROJECT_SLUG != '' && vars.SIGNPATH_SIGNING_POLICY_SLUG != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: rift-companion-unsigned-exe
+          path: target/release/rift-companion.exe
+          if-no-files-found: error
+          retention-days: 1
+
+      # La aprobación en SignPath es manual (política de la
+      # fundación): el workflow espera hasta una hora a que el
+      # aprobador acepte la solicitud; si nadie aprueba, falla sin
+      # publicar nada en vez de publicar sin firmar.
+      - name: Firmar el ejecutable con SignPath
+        if: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' && vars.SIGNPATH_PROJECT_SLUG != '' && vars.SIGNPATH_SIGNING_POLICY_SLUG != '' }}
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          github-artifact-id: ${{ steps.upload-unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 3600
+          output-artifact-directory: signed
+
+      - name: Empaquetar el ejecutable
+        shell: pwsh
+        env:
+          SIGNPATH_CONFIGURED: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' && vars.SIGNPATH_PROJECT_SLUG != '' && vars.SIGNPATH_SIGNING_POLICY_SLUG != '' }}
+        run: |
           New-Item -ItemType Directory -Force dist/rift-companion | Out-Null
-          Copy-Item target/release/rift-companion.exe dist/rift-companion/
+          if ($env:SIGNPATH_CONFIGURED -eq 'true') {
+            # Con firma configurada nunca se cae en silencio al .exe
+            # sin firmar: si falta el firmado o no valida, se falla.
+            if (-not (Test-Path signed/rift-companion.exe)) {
+              throw "SignPath está configurado pero no hay signed/rift-companion.exe; no se publica sin firmar."
+            }
+            $signature = Get-AuthenticodeSignature signed/rift-companion.exe
+            if ($signature.Status -ne 'Valid') {
+              throw "La firma de signed/rift-companion.exe no es válida: $($signature.Status) $($signature.StatusMessage)"
+            }
+            Write-Host "Empaquetando el ejecutable FIRMADO (firmante: $($signature.SignerCertificate.Subject))."
+            Copy-Item signed/rift-companion.exe dist/rift-companion/
+          } else {
+            Write-Host "::notice::Empaquetando el ejecutable SIN FIRMAR (SignPath no configurado; ver docs/signing.md)."
+            Copy-Item target/release/rift-companion.exe dist/rift-companion/
+          }
           Copy-Item README.md dist/rift-companion/
           Copy-Item LICENSE dist/rift-companion/
           Compress-Archive -Path dist/rift-companion/* `
@@ -64,6 +131,11 @@ jobs:
             $range = "${{ github.ref_name }}"
           }
           $commits = git log $range --pretty=format:"- %s" --no-merges --max-count=50
+          if (Test-Path signed/rift-companion.exe) {
+            $signing = "El ejecutable va firmado digitalmente. Free code signing provided by SignPath.io, certificate by SignPath Foundation. Política de firma: https://github.com/fmanso/rift-companion#code-signing-policy"
+          } else {
+            $signing = "Esta release se publica **sin firmar** (la firma con SignPath aún no está activa; ver ``docs/signing.md``), así que Windows SmartScreen puede avisar la primera vez."
+          }
           $notes = @"
           ## Rift Companion ${{ github.ref_name }}
 
@@ -71,6 +143,8 @@ jobs:
           ``rift-companion.exe``. No necesita instalador ni permisos de
           administrador; tus ajustes, clave y datos locales se conservan
           entre versiones.
+
+          $signing
 
           Solo Rankeds de League of Legends: sin overlay, sin lectura de
           memoria y sin telemetría. Código abierto (MIT).

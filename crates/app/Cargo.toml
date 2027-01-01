@@ -1,6 +1,6 @@
 [package]
 name = "rift-companion"
-version = "0.12.0"
+version = "0.13.0"
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
@@ -17,6 +17,8 @@ tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 directories = "6"
+# Portapapeles para el diagnóstico exportable (v0.13).
+arboard = "3"
 # Hora local para el día de sesión y las etiquetas de la gráfica.
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 

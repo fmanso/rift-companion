@@ -129,6 +129,13 @@ impl CompositeProvider {
         })
     }
 
+    /// Sustituye el endpoint MCP de OP.GG (tests de degradación con
+    /// un endpoint muerto; la app no lo usa).
+    pub fn with_opgg_endpoint(mut self, endpoint: String) -> CoreResult<Self> {
+        self.opgg = Mutex::new(OpggClient::with_endpoint(endpoint)?);
+        Ok(self)
+    }
+
     pub fn with_store(mut self, store: Arc<Store>) -> Self {
         self.store = Some(store);
         self
@@ -424,5 +431,124 @@ mod tests {
         assert!(bundle.decision_note.contains("Sin muestra local"));
 
         assert!(choose_bundle(None, None).is_none());
+    }
+
+    fn dd_fixture() -> DataDragon {
+        use serde_json::json;
+        DataDragon::from_json(
+            "15.1.1".into(),
+            &json!({"data": {"Ahri": {"key": "103", "name": "Ahri"}}}),
+            &json!({"data": {
+                "1056": {"name": "Doran's Ring"},
+                "6655": {"name": "Luden's Companion"},
+                "3020": {"name": "Sorcerer's Shoes"}
+            }}),
+            &json!([
+                {"id": 8200, "name": "Sorcery", "icon": "a.png", "slots": [{"runes": [
+                    {"id": 8214, "name": "Summon Aery", "icon": "a.png"},
+                    {"id": 8226, "name": "Manaflow Band", "icon": "a.png"},
+                    {"id": 8210, "name": "Transcendence", "icon": "a.png"},
+                    {"id": 8237, "name": "Scorch", "icon": "a.png"}
+                ]}]},
+                {"id": 8300, "name": "Inspiration", "icon": "b.png", "slots": [{"runes": [
+                    {"id": 8347, "name": "Cosmic Insight", "icon": "b.png"},
+                    {"id": 8304, "name": "Biscuit Delivery", "icon": "b.png"}
+                ]}]}
+            ]),
+            &json!({"data": {
+                "SummonerFlash": {"key": "4", "name": "Flash"},
+                "SummonerTeleport": {"key": "12", "name": "Teleport"}
+            }}),
+        )
+        .unwrap()
+    }
+
+    fn ahri_rec(source: RecommendationSource, fetched_at_unix: u64) -> Recommendation {
+        let mut rec = rec(source, 1000);
+        rec.champion_id = 103;
+        rec.champion_name = "Ahri".into();
+        rec.role = Role::Mid;
+        rec.rune_ids = vec![8214, 8226, 8210, 8237, 8347, 8304, 5005, 5008, 5001];
+        rec.spell_ids = vec![4, 12];
+        rec.starter_item_ids = vec![1056];
+        rec.core_item_ids = vec![6655];
+        rec.boots_item_id = Some(3020);
+        rec.fetched_at_unix = fetched_at_unix;
+        rec
+    }
+
+    /// Caos de fuente: con OP.GG caído (endpoint muerto) la
+    /// recomendación degrada a caché caducada etiquetada, sin caché
+    /// a preset, y sin nada a un error claro. Nunca a datos frescos
+    /// inventados.
+    #[tokio::test]
+    async fn chaos_dead_opgg_degrades_to_stale_cache_then_preset() {
+        let champion = ChampionRef {
+            id: 103,
+            key: "Ahri".into(),
+            name: "Ahri".into(),
+        };
+        let dead = "http://127.0.0.1:1/mcp".to_string();
+        let base = std::env::temp_dir().join(format!("rift-provider-chaos-{}", std::process::id()));
+
+        // 1) Caché caducada: se sirve etiquetada como tal.
+        let cache = RecommendationCache::with_ttl(base.join("con-cache"), 3600);
+        cache
+            .put(&ahri_rec(
+                RecommendationSource::Opgg,
+                crate::model::now_unix() - 7200,
+            ))
+            .unwrap();
+        let provider = CompositeProvider::new(cache, Vec::new(), Arc::new(dd_fixture()))
+            .unwrap()
+            .with_opgg_endpoint(dead.clone())
+            .unwrap();
+        let bundle = provider
+            .recommendation(&champion, Role::Mid, RankedMode::SoloDuo)
+            .await
+            .unwrap();
+        assert_eq!(bundle.main.source, RecommendationSource::StaleCache);
+        assert_eq!(bundle.main.champion_id, 103);
+
+        // 2) Sin caché pero con preset: manda el preset.
+        let preset = Preset {
+            champion_id: 103,
+            champion_name: "Ahri".into(),
+            role: Role::Mid,
+            primary_style_id: 8200,
+            sub_style_id: 8300,
+            rune_ids: vec![8214, 8226, 8210, 8237, 8347, 8304, 5005, 5008, 5001],
+            spell_ids: vec![4, 12],
+            starter_item_ids: vec![1056],
+            core_item_ids: vec![6655],
+            boots_item_id: Some(3020),
+            situational_item_ids: Vec::new(),
+            skill_order: vec!["Q".into(), "W".into(), "E".into()],
+        };
+        let cache = RecommendationCache::with_ttl(base.join("sin-cache"), 3600);
+        let provider = CompositeProvider::new(cache, vec![preset], Arc::new(dd_fixture()))
+            .unwrap()
+            .with_opgg_endpoint(dead.clone())
+            .unwrap();
+        let bundle = provider
+            .recommendation(&champion, Role::Mid, RankedMode::SoloDuo)
+            .await
+            .unwrap();
+        assert_eq!(bundle.main.source, RecommendationSource::Preset);
+
+        // 3) Sin caché ni preset: error claro, no recomendación falsa.
+        let cache = RecommendationCache::with_ttl(base.join("vacia"), 3600);
+        let provider = CompositeProvider::new(cache, Vec::new(), Arc::new(dd_fixture()))
+            .unwrap()
+            .with_opgg_endpoint(dead)
+            .unwrap();
+        let error = provider
+            .recommendation(&champion, Role::Mid, RankedMode::SoloDuo)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("sin recomendación"), "{error}");
+
+        let _ = std::fs::remove_dir_all(base);
     }
 }

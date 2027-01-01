@@ -57,26 +57,47 @@ global Theme {
     out property <color> error: #e05252;
     out property <length> radius: 14px;
     out property <length> radius-s: 9px;
+    // Escala de letra elegida en Preferencias (v0.13): 1.0, 1.1 o
+    // 1.25. AppWindow la sincroniza desde su propiedad font-scale y
+    // todos los tamaños de abajo derivan de ella; a 1.0 el aspecto es
+    // el de siempre.
+    in-out property <float> font-scale: 1.0;
+    out property <length> fs-title: 26px * font-scale;
+    out property <length> fs-heading: 22px * font-scale;
+    out property <length> fs-apply: 16px * font-scale;
+    out property <length> fs-section: 15px * font-scale;
+    out property <length> fs-subtitle: 14px * font-scale;
+    out property <length> fs-body: 13px * font-scale;
+    out property <length> fs-caption: 11px * font-scale;
+    // Tamaños puntuales que ya existían fuera de la escala principal;
+    // se conservan tal cual a 100 % y escalan igual que el resto.
+    out property <length> fs-champion-initial: 34px * font-scale;
+    out property <length> fs-skill: 20px * font-scale;
+    out property <length> fs-glyph: 18px * font-scale;
+    out property <length> fs-toggle: 17px * font-scale;
+    out property <length> fs-badge: 12px * font-scale;
+    out property <length> fs-icon-label: 10px * font-scale;
 }
 
-// Escala tipográfica: título 26 / sección 15 / cuerpo 13 / pie 11.
+// Escala tipográfica: título 26 / sección 15 / cuerpo 13 / pie 11,
+// multiplicada por Theme.font-scale.
 component Title inherits Text {
     color: Theme.text;
-    font-size: 26px;
+    font-size: Theme.fs-title;
     font-weight: 800;
     overflow: elide;
 }
 
 component SectionTitle inherits Text {
     color: Theme.gold-soft;
-    font-size: 15px;
+    font-size: Theme.fs-section;
     font-weight: 700;
     overflow: elide;
 }
 
 component Label inherits Text {
     color: Theme.gold;
-    font-size: 11px;
+    font-size: Theme.fs-caption;
     font-weight: 700;
     letter-spacing: 1.4px;
     overflow: elide;
@@ -84,19 +105,19 @@ component Label inherits Text {
 
 component Body inherits Text {
     color: Theme.text;
-    font-size: 13px;
+    font-size: Theme.fs-body;
     wrap: word-wrap;
 }
 
 component Muted inherits Text {
     color: Theme.text-2;
-    font-size: 13px;
+    font-size: Theme.fs-body;
     wrap: word-wrap;
 }
 
 component Caption inherits Text {
     color: Theme.text-3;
-    font-size: 11px;
+    font-size: Theme.fs-caption;
     wrap: word-wrap;
 }
 
@@ -133,7 +154,7 @@ component PrimaryButton inherits Rectangle {
         text: root.label;
         overflow: elide;
         color: root.enabled ? #0a1428 : Theme.text-3;
-        font-size: 16px;
+        font-size: Theme.fs-apply;
         font-weight: 800;
         horizontal-alignment: center;
         vertical-alignment: center;
@@ -161,7 +182,7 @@ component SecondaryButton inherits Rectangle {
         text: root.label;
         overflow: elide;
         color: root.danger ? #ff9d9d : Theme.teal;
-        font-size: 13px;
+        font-size: Theme.fs-body;
         font-weight: 700;
         horizontal-alignment: center;
         vertical-alignment: center;
@@ -186,7 +207,7 @@ component SegmentedButton inherits Rectangle {
         text: root.label;
         overflow: elide;
         color: root.active ? Theme.gold-soft : Theme.text-2;
-        font-size: 13px;
+        font-size: Theme.fs-body;
         font-weight: 700;
         horizontal-alignment: center;
         vertical-alignment: center;
@@ -217,7 +238,7 @@ component VariantCard inherits Rectangle {
             Text {
                 text: root.item.title;
                 color: root.item.selected ? Theme.gold-soft : Theme.text;
-                font-size: 13px;
+                font-size: Theme.fs-body;
                 font-weight: 800;
                 overflow: elide;
                 horizontal-stretch: 1;
@@ -226,7 +247,7 @@ component VariantCard inherits Rectangle {
             if root.item.recommended: Text {
                 text: "Recomendada";
                 color: Theme.teal;
-                font-size: 11px;
+                font-size: Theme.fs-caption;
                 font-weight: 800;
             }
         }
@@ -266,7 +287,7 @@ component Badge inherits Rectangle {
     badge-text := Text {
         text: root.label;
         color: root.accent;
-        font-size: 12px;
+        font-size: Theme.fs-badge;
         font-weight: 700;
         horizontal-alignment: center;
         vertical-alignment: center;
@@ -294,7 +315,7 @@ component Collapsible inherits VerticalLayout {
             Text {
                 text: root.expanded ? "−" : "+";
                 color: Theme.teal;
-                font-size: 17px;
+                font-size: Theme.fs-toggle;
                 font-weight: 700;
                 vertical-alignment: center;
             }
@@ -319,7 +340,7 @@ component EmptyState inherits VerticalLayout {
     Text {
         text: root.title;
         color: Theme.text-2;
-        font-size: 14px;
+        font-size: Theme.fs-subtitle;
         font-weight: 700;
         horizontal-alignment: center;
         wrap: word-wrap;
@@ -354,7 +375,7 @@ component IconTile inherits VerticalLayout {
         if !root.item.has-icon: Text {
             text: "?";
             color: Theme.teal;
-            font-size: 18px;
+            font-size: Theme.fs-glyph;
             font-weight: 700;
             horizontal-alignment: center;
             vertical-alignment: center;
@@ -363,7 +384,7 @@ component IconTile inherits VerticalLayout {
     Text {
         text: root.item.label;
         color: Theme.text-2;
-        font-size: 10px;
+        font-size: Theme.fs-icon-label;
         horizontal-alignment: center;
         wrap: word-wrap;
     }
@@ -403,7 +424,7 @@ component PurchaseSequence inherits VerticalLayout {
             Text {
                 text: item.step;
                 color: Theme.gold;
-                font-size: 13px;
+                font-size: Theme.fs-body;
                 font-weight: 800;
                 horizontal-alignment: center;
                 vertical-alignment: center;
@@ -426,7 +447,7 @@ component PurchaseSequence inherits VerticalLayout {
             if !item.has-icon: Text {
                 text: "?";
                 color: Theme.teal;
-                font-size: 18px;
+                font-size: Theme.fs-glyph;
                 font-weight: 700;
                 horizontal-alignment: center;
                 vertical-alignment: center;
@@ -435,7 +456,7 @@ component PurchaseSequence inherits VerticalLayout {
         Text {
             text: item.label;
             color: Theme.text;
-            font-size: 14px;
+            font-size: Theme.fs-subtitle;
             font-weight: 600;
             vertical-alignment: center;
             overflow: elide;
@@ -497,7 +518,7 @@ component MatchupList inherits VerticalLayout {
                 if !item.has-icon: Text {
                     text: "?";
                     color: Theme.teal;
-                    font-size: 14px;
+                    font-size: Theme.fs-subtitle;
                     font-weight: 700;
                     horizontal-alignment: center;
                     vertical-alignment: center;
@@ -506,7 +527,7 @@ component MatchupList inherits VerticalLayout {
             Text {
                 text: item.label;
                 color: item.highlighted ? #ffb3b3 : Theme.text;
-                font-size: 13px;
+                font-size: Theme.fs-body;
                 font-weight: item.highlighted ? 800 : 600;
                 vertical-alignment: center;
                 overflow: elide;
@@ -515,7 +536,7 @@ component MatchupList inherits VerticalLayout {
             Text {
                 text: item.detail;
                 color: Theme.text-2;
-                font-size: 12px;
+                font-size: Theme.fs-badge;
                 vertical-alignment: center;
             }
         }
@@ -594,7 +615,7 @@ component NavItem inherits Rectangle {
         Text {
             text: root.label;
             color: root.active ? Theme.gold-soft : Theme.text-2;
-            font-size: 15px;
+            font-size: Theme.fs-section;
             font-weight: root.active ? 800 : 600;
             vertical-alignment: center;
             horizontal-stretch: 1;
@@ -689,7 +710,7 @@ component AlertBanner inherits Rectangle {
             Text {
                 text: root.title;
                 color: root.is-error ? #ffb3b3 : #f0d9a0;
-                font-size: 14px;
+                font-size: Theme.fs-subtitle;
                 font-weight: 800;
                 wrap: word-wrap;
             }
@@ -710,7 +731,10 @@ export component AppWindow inherits Window {
     background: transparent;
     default-font-family: "Segoe UI";
 
-    init => { Palette.color-scheme = ColorScheme.dark; }
+    init => {
+        Palette.color-scheme = ColorScheme.dark;
+        Theme.font-scale = root.font-scale;
+    }
 
     // Navegación: 0 Partida, 1 Progreso, 2 Ajustes.
     in-out property <int> current-tab: 0;
@@ -821,6 +845,14 @@ export component AppWindow inherits Window {
     in-out property <bool> check-updates: true;
     in-out property <bool> minimize-to-tray: false;
     in-out property <bool> global-hotkey: true;
+    // Madurez (v0.13): instalación en un clic, escala de letra y
+    // copia/diagnóstico. font-scale-label es la etiqueta del
+    // selector («100 %», «110 %» o «125 %») y font-scale su factor.
+    in property <bool> update-installing: false;
+    in-out property <float> font-scale: 1.0;
+    in-out property <string> font-scale-label: "100 %";
+    in-out property <string> backup-path: "";
+    in property <string> backup-status: "";
     in property <bool> show-draft: false;
     in property <string> draft-phase-label: "";
     in property <string> draft-note: "";
@@ -884,6 +916,16 @@ export component AppWindow inherits Window {
     callback check-updates-changed(bool);
     callback minimize-to-tray-changed(bool);
     callback global-hotkey-changed(bool);
+    callback install-update-clicked();
+    callback font-scale-selected(string);
+    callback export-backup-clicked();
+    callback import-backup-clicked();
+    callback copy-diagnostics-clicked();
+
+    // La escala vive en Theme (la usan todos los componentes); la
+    // ventana la expone para que Rust la fije al arrancar y al
+    // cambiar el selector de Preferencias.
+    changed font-scale => { Theme.font-scale = root.font-scale; }
 
     // «Configurar clave» y los avisos del colector piden abrir ajustes:
     // en el rediseño eso es ir a la pestaña Ajustes.
@@ -928,7 +970,7 @@ export component AppWindow inherits Window {
                         Text {
                             text: "Rift Companion";
                             color: Theme.gold-soft;
-                            font-size: 14px;
+                            font-size: Theme.fs-subtitle;
                             font-weight: 800;
                             letter-spacing: 0.6px;
                             vertical-alignment: center;
@@ -940,7 +982,7 @@ export component AppWindow inherits Window {
                         if root.draft-phase-label != "" && root.show-draft: Text {
                             text: root.draft-phase-label;
                             color: Theme.teal;
-                            font-size: 13px;
+                            font-size: Theme.fs-body;
                             font-weight: 700;
                             vertical-alignment: center;
                         }
@@ -967,8 +1009,9 @@ export component AppWindow inherits Window {
                 }
             }
 
-            // Aviso discreto de actualización: enlace a la release,
-            // sin descarga automática y descartable.
+            // Aviso discreto de actualización: descargar e instalar
+            // con un clic (verificando origen y digest), enlace a la
+            // release o descartar. Nada se descarga sin pulsar.
             if root.update-text != "": Rectangle {
                 background: #0a2a3a;
                 border-width: 1px;
@@ -982,23 +1025,32 @@ export component AppWindow inherits Window {
                     Text {
                         text: root.update-text;
                         color: Theme.text;
-                        font-size: 13px;
+                        font-size: Theme.fs-body;
                         font-weight: 700;
                         vertical-alignment: center;
                         overflow: elide;
                         horizontal-stretch: 1;
                         min-width: 0px;
                     }
+                    PrimaryButton {
+                        width: 212px;
+                        height: 32px;
+                        label: root.update-installing ? "Descargando…" : "Descargar e instalar";
+                        enabled: !root.update-installing;
+                        clicked => { root.install-update-clicked(); }
+                    }
                     SecondaryButton {
                         width: 110px;
                         height: 32px;
                         label: "Ver release";
+                        enabled: !root.update-installing;
                         clicked => { root.open-update-clicked(); }
                     }
                     SecondaryButton {
                         width: 96px;
                         height: 32px;
                         label: "Ahora no";
+                        enabled: !root.update-installing;
                         clicked => { root.dismiss-update-clicked(); }
                     }
                 }
@@ -1097,7 +1149,7 @@ export component AppWindow inherits Window {
                                     if !root.has-champion-icon: Text {
                                         text: root.champion-initial;
                                         color: Theme.gold;
-                                        font-size: 34px;
+                                        font-size: Theme.fs-champion-initial;
                                         font-weight: 800;
                                         horizontal-alignment: center;
                                         vertical-alignment: center;
@@ -1115,14 +1167,14 @@ export component AppWindow inherits Window {
                                         if root.role-label != "": Text {
                                             text: root.role-label;
                                             color: Theme.text-2;
-                                            font-size: 14px;
+                                            font-size: Theme.fs-subtitle;
                                             vertical-alignment: center;
                                         }
                                         if root.source-badge != "": Badge { label: root.source-badge; }
                                         if root.winrate-label != "": Text {
                                             text: root.winrate-label;
                                             color: Theme.teal;
-                                            font-size: 14px;
+                                            font-size: Theme.fs-subtitle;
                                             font-weight: 700;
                                             vertical-alignment: center;
                                         }
@@ -1241,7 +1293,7 @@ export component AppWindow inherits Window {
                                                 Text {
                                                     text: root.skill-order-label == "" ? "—" : root.skill-order-label;
                                                     color: Theme.text;
-                                                    font-size: 20px;
+                                                    font-size: Theme.fs-skill;
                                                     font-weight: 800;
                                                 }
                                                 if root.skill-sequence-label != "": Collapsible {
@@ -1401,7 +1453,7 @@ export component AppWindow inherits Window {
                                         }
                                         if root.session-text != "": Body {
                                             text: root.session-text;
-                                            font-size: 15px;
+                                            font-size: Theme.fs-section;
                                             font-weight: 700;
                                         }
                                         for line in root.session-lines: Muted { text: line; }
@@ -1476,7 +1528,7 @@ export component AppWindow inherits Window {
                                 }
                                 if root.postgame-analysis-title != "": Body {
                                     text: root.postgame-analysis-title;
-                                    font-size: 15px;
+                                    font-size: Theme.fs-section;
                                     font-weight: 700;
                                 }
                                 if root.postgame-analysis-note != "": Caption {
@@ -1738,7 +1790,7 @@ export component AppWindow inherits Window {
                                             toggled => { root.check-updates-changed(root.check-updates); }
                                         }
                                         Caption {
-                                            text: "Como mucho una vez al día. Solo avisa y enlaza a la release; no descarga nada.";
+                                            text: "Como mucho una vez al día. Avisa si hay versión nueva y puedes descargarla e instalarla con un clic, verificando su origen y su digest.";
                                         }
                                         CheckBox {
                                             min-width: 0px;
@@ -1757,6 +1809,26 @@ export component AppWindow inherits Window {
                                         }
                                         Caption {
                                             text: "Solo en Windows. Si otra app ya usa la combinación, se anota en el registro y la app sigue igual.";
+                                        }
+                                        Divider { }
+                                        Label { text: "TAMAÑO DE LETRA"; }
+                                        Rectangle {
+                                            height: 42px;
+                                            border-radius: 11px;
+                                            border-width: 1px;
+                                            border-color: Theme.border;
+                                            background: Theme.surface;
+                                            HorizontalLayout {
+                                                padding: 4px;
+                                                spacing: 4px;
+                                                for label in ["100 %", "110 %", "125 %"]: SegmentedButton {
+                                                    horizontal-stretch: 1;
+                                                    min-width: 0px;
+                                                    label: label;
+                                                    active: root.font-scale-label == label;
+                                                    clicked => { root.font-scale-selected(label); }
+                                                }
+                                            }
                                         }
                                         Divider { }
                                         Label { text: "GUARDARRAÍL · 0 = APAGADO"; }
@@ -1786,6 +1858,37 @@ export component AppWindow inherits Window {
                                         SecondaryButton {
                                             label: "Guardar guardarraíl";
                                             clicked => { root.save-guardrail-clicked(); }
+                                        }
+                                    }
+
+                                    Card {
+                                        SectionTitle { text: "Copia y diagnóstico"; }
+                                        SecondaryButton {
+                                            label: "Exportar copia";
+                                            clicked => { root.export-backup-clicked(); }
+                                        }
+                                        LineEdit {
+                                            min-width: 0px;
+                                            placeholder-text: "Ruta de la copia a restaurar";
+                                            text <=> root.backup-path;
+                                        }
+                                        SecondaryButton {
+                                            label: "Restaurar copia";
+                                            clicked => { root.import-backup-clicked(); }
+                                        }
+                                        Caption {
+                                            text: "Sin claves. Al restaurar se guarda una copia previa y se aplica al reiniciar.";
+                                        }
+                                        Divider { }
+                                        SecondaryButton {
+                                            label: "Copiar diagnóstico";
+                                            clicked => { root.copy-diagnostics-clicked(); }
+                                        }
+                                        Caption {
+                                            text: "Sin claves ni contraseñas, para pegarlo al pedir ayuda.";
+                                        }
+                                        if root.backup-status != "": Caption {
+                                            text: root.backup-status;
                                         }
                                     }
                                 }
@@ -1878,7 +1981,7 @@ export component AppWindow inherits Window {
                                                 Text {
                                                     text: item.title;
                                                     color: Theme.text;
-                                                    font-size: 13px;
+                                                    font-size: Theme.fs-body;
                                                     font-weight: 700;
                                                     overflow: elide;
                                                     horizontal-stretch: 1;
@@ -1984,7 +2087,7 @@ export component AppWindow inherits Window {
             Text {
                 text: "Acerca de Rift Companion";
                 color: Theme.gold-soft;
-                font-size: 22px;
+                font-size: Theme.fs-heading;
                 font-weight: 800;
             }
             Muted {

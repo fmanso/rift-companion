@@ -508,6 +508,27 @@ impl Store {
         })
     }
 
+    /// Copia consistente de la base en `path` con `VACUUM INTO`,
+    /// segura con la conexión abierta (para la copia de seguridad).
+    /// Si `path` ya existe se sustituye: `VACUUM INTO` exige un
+    /// destino nuevo.
+    pub fn vacuum_into(&self, path: &Path) -> CoreResult<()> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        if path.is_file() {
+            std::fs::remove_file(path)?;
+        }
+        // VACUUM INTO no acepta parámetros ligados: la ruta va como
+        // literal SQL con las comillas simples duplicadas.
+        let literal = path.to_string_lossy().replace('\'', "''");
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute_batch(&format!("VACUUM INTO '{literal}'"))
+            .map_err(db_error)
+    }
+
     pub fn is_seen(&self, match_id: &str) -> bool {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.query_row(

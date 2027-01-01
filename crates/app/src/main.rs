@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use rift_core::backup::{apply_pending_restore, export_backup, stage_restore};
 use rift_core::cache::RecommendationCache;
 use rift_core::collector::{neighboring_brackets, Collector, CollectorConfig, CollectorProgress};
 use rift_core::coverage::{
@@ -8,6 +9,7 @@ use rift_core::coverage::{
 };
 use rift_core::datadragon::{cache_icon, DataDragon};
 use rift_core::diag::DiagLog;
+use rift_core::diagnostics::{build_diagnostics_report, DiagnosticsInput};
 use rift_core::draft::{
     analyze_composition, rank_pool_picks, suggest_bans, MatchupEvidence, PoolChampionData,
 };
@@ -38,9 +40,15 @@ use rift_core::session::{
     day_stats, evaluate_guardrails, lp_series, net_lp_today, pool_panel, LeagueSnapshot,
     NetLpReference, PersonalMatch,
 };
-use rift_core::settings::{parse_pool_text, pool_to_text, AppSettings};
+use rift_core::settings::{
+    normalize_font_scale_percent, parse_pool_text, pool_to_text, AppSettings,
+};
 use rift_core::store::{CollectorRunPoolSample, CollectorRunRecord, Store};
-use rift_core::update::{fetch_latest_release, should_check_for_update, update_notice};
+#[cfg(target_os = "windows")]
+use rift_core::update::{download_and_stage_update, replacement_script};
+use rift_core::update::{
+    fetch_latest_release, should_check_for_update, update_notice, LatestRelease,
+};
 use rift_core::variants::{
     apply_key, auto_apply_variant, build_variants, ApplyKey, VariantId, VariantSet,
 };
@@ -182,6 +190,9 @@ struct AppState {
     pro_fetch_key: Option<(i64, Role)>,
     /// Enlace a la release nueva si hay aviso de actualización (v0.11).
     update_url: Option<String>,
+    /// Release nueva completa (v0.13): asset verificado para el
+    /// botón «Descargar e instalar».
+    update_release: Option<LatestRelease>,
     /// Ventana oculta en la bandeja (no minimizada): el atajo global
     /// y la bandeja la restauran; is_visible también es false al
     /// minimizar, por eso se lleva aparte.
@@ -3229,6 +3240,356 @@ fn quit_app(ctx: &AppCtx) {
     }
 }
 
+/// Estado de copia/diagnóstico en la tarjeta de Ajustes (v0.13).
+fn set_backup_status(weak: &slint::Weak<AppWindow>, text: String) {
+    let _ = weak.upgrade_in_event_loop(move |ui| {
+        ui.set_backup_status(SharedString::from(text.as_str()));
+    });
+}
+
+/// Copia consistente de la base del colector a un temporal, para
+/// exportar o para la copia previa a una restauración. Sin almacén
+/// abierto se usa el archivo tal cual si existe.
+fn consistent_db_copy(ctx: &AppCtx, dest: &Path) -> Option<PathBuf> {
+    let store = ctx.state.lock().unwrap().store.clone();
+    match store {
+        Some(store) => match store.vacuum_into(dest) {
+            Ok(()) => Some(dest.to_path_buf()),
+            Err(e) => {
+                ctx.log
+                    .log(&format!("copia consistente de la base fallida: {e}"));
+                None
+            }
+        },
+        None => {
+            let db = ctx.paths.collector_db();
+            db.is_file().then_some(db)
+        }
+    }
+}
+
+/// Exportar copia (v0.13): ajustes, pool y base local en un zip sin
+/// claves, en `config/backups/`. La ruta queda en el campo de
+/// restauración para poder reutilizarla o moverla.
+fn export_backup_clicked(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
+    let settings = ctx.state.lock().unwrap().settings.clone();
+    let backups_dir = ctx.paths.config_dir.join("backups");
+    let dest = backups_dir.join(format!(
+        "rift-companion-backup-{}.zip",
+        rift_core::model::now_unix()
+    ));
+    let temp_db = backups_dir.join(format!(".export-db-{}.db", std::process::id()));
+    let _ = std::fs::create_dir_all(&backups_dir);
+    let db_copy = consistent_db_copy(ctx, &temp_db);
+    let result = export_backup(
+        &settings,
+        db_copy.as_deref(),
+        &dest,
+        env!("CARGO_PKG_VERSION"),
+    );
+    if db_copy.as_deref() == Some(temp_db.as_path()) {
+        let _ = std::fs::remove_file(&temp_db);
+    }
+    match result {
+        Ok(()) => {
+            ctx.log.log("copia de seguridad exportada");
+            let path_text = dest.to_string_lossy().into_owned();
+            let _ = weak.upgrade_in_event_loop(move |ui| {
+                ui.set_backup_path(SharedString::from(path_text.as_str()));
+                ui.set_backup_status(SharedString::from(
+                    format!("Copia guardada en {path_text}").as_str(),
+                ));
+            });
+        }
+        Err(e) => {
+            ctx.log.log(&format!("exportar copia falló: {e}"));
+            set_backup_status(weak, format!("No se pudo exportar la copia: {e}"));
+        }
+    }
+}
+
+/// Restaurar copia (v0.13): valida el archivo, guarda copia previa
+/// automática de lo actual y deja la restauración preparada para el
+/// próximo arranque (la base está abierta en esta sesión).
+fn import_backup_clicked(ctx: &AppCtx, weak: &slint::Weak<AppWindow>, raw_path: &str) {
+    let backup_path = PathBuf::from(raw_path.trim().trim_matches('"'));
+    if backup_path.as_os_str().is_empty() {
+        set_backup_status(weak, "Escribe la ruta de la copia a restaurar.".into());
+        return;
+    }
+    let settings = ctx.state.lock().unwrap().settings.clone();
+    let backups_dir = ctx.paths.config_dir.join("backups");
+    let _ = std::fs::create_dir_all(&backups_dir);
+    let temp_db = backups_dir.join(format!(".pre-restore-db-{}.db", std::process::id()));
+    let db_copy = consistent_db_copy(ctx, &temp_db);
+    let result = stage_restore(
+        &backup_path,
+        &ctx.paths.config_dir,
+        &ctx.paths.data_dir,
+        &settings,
+        db_copy.as_deref(),
+        env!("CARGO_PKG_VERSION"),
+    );
+    if db_copy.as_deref() == Some(temp_db.as_path()) {
+        let _ = std::fs::remove_file(&temp_db);
+    }
+    match result {
+        Ok(staged) => {
+            ctx.log.log(&format!(
+                "restauración preparada desde copia de la v{}; copia previa en {}",
+                staged.info.app_version,
+                staged.pre_restore_backup.display()
+            ));
+            set_backup_status(
+                weak,
+                format!(
+                    "Copia de la v{} validada. Se aplicará al reiniciar la app. \
+                     Copia previa de lo actual: {}",
+                    staged.info.app_version,
+                    staged.pre_restore_backup.display()
+                ),
+            );
+        }
+        Err(e) => {
+            ctx.log.log(&format!("restaurar copia falló: {e}"));
+            set_backup_status(weak, format!("No se pudo restaurar: {e}"));
+        }
+    }
+}
+
+/// Copiar diagnóstico (v0.13): informe breve sin secretos al
+/// portapapeles; si el portapapeles no responde, archivo en config.
+fn copy_diagnostics_clicked(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
+    let input = {
+        let guard = ctx.state.lock().unwrap();
+        let connection = if guard.blocked_message.is_some() {
+            "cliente abierto, modo no soportado".to_string()
+        } else if guard.phase.is_empty() {
+            "sin cliente detectado".to_string()
+        } else {
+            "conectado al cliente".to_string()
+        };
+        let phase_queue = match (&guard.queue, guard.phase.is_empty()) {
+            (Some(queue), _) => format!(
+                "{} · {}",
+                guard.phase,
+                queue.name.as_deref().unwrap_or("cola desconocida")
+            ),
+            (None, false) => guard.phase.clone(),
+            (None, true) => String::new(),
+        };
+        let data_dragon = guard
+            .dd
+            .as_ref()
+            .map(|dd| dd.version.clone())
+            .unwrap_or_default();
+        let mut sources = Vec::new();
+        if let Some(rec) = &guard.recommendation {
+            sources.push((
+                "Recomendación".to_string(),
+                format!(
+                    "{} · parche {} · n={} · {}",
+                    rec.source.label_es(),
+                    rec.patch.as_deref().unwrap_or("?"),
+                    rec.sample_size
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|| "?".into()),
+                    format_unix_short(rec.fetched_at_unix as i64)
+                ),
+            ));
+        }
+        if let Some(meta) = &guard.meta {
+            sources.push((
+                "Meta OP.GG".to_string(),
+                format!(
+                    "{} campeones · parche {} · {}",
+                    meta.entries.len(),
+                    meta.patch.as_deref().unwrap_or("?"),
+                    format_unix_short(meta.fetched_at_unix as i64)
+                ),
+            ));
+        }
+        if !guard.pro_status.is_empty() {
+            sources.push(("Pro Leaguepedia".to_string(), guard.pro_status.clone()));
+        }
+        let collector = guard
+            .store
+            .as_ref()
+            .and_then(|store| store.latest_collector_run())
+            .map(|run| {
+                format!(
+                    "última tanda {} · {} partidas nuevas · parche {}",
+                    format_unix_short(run.finished_at_unix),
+                    run.new_matches,
+                    run.patch
+                )
+            })
+            .unwrap_or_else(|| "sin tandas registradas".to_string());
+        let settings = &guard.settings;
+        let settings_summary = format!(
+            "plataforma {}, pool {} campeones, auto-aplicar {}, colector automático {}, \
+             clave Riot {}, bot password {}, letra {} %",
+            settings.platform_id,
+            settings.pool.len(),
+            if settings.auto_apply { "sí" } else { "no" },
+            if settings.auto_collect { "sí" } else { "no" },
+            if guard.has_api_key {
+                "guardada"
+            } else {
+                "sin guardar"
+            },
+            if guard.has_fandom_password {
+                "guardada"
+            } else {
+                "sin guardar"
+            },
+            settings.normalized_font_scale_percent()
+        );
+        DiagnosticsInput {
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
+            os: format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
+            connection,
+            phase_queue,
+            data_dragon,
+            sources,
+            collector,
+            settings_summary,
+        }
+    };
+    let report = build_diagnostics_report(&input, ctx.log.path(), 40);
+    match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_text(report.clone())) {
+        Ok(()) => {
+            ctx.log.log("diagnóstico copiado al portapapeles");
+            set_backup_status(
+                weak,
+                "Diagnóstico copiado. Pégalo donde pidas ayuda.".into(),
+            );
+        }
+        Err(e) => {
+            let dest = ctx.paths.config_dir.join("diagnostico.txt");
+            match std::fs::write(&dest, &report) {
+                Ok(()) => {
+                    ctx.log.log(&format!(
+                        "portapapeles no disponible ({e}); diagnóstico en archivo"
+                    ));
+                    set_backup_status(
+                        weak,
+                        format!(
+                            "No se pudo copiar; diagnóstico guardado en {}",
+                            dest.display()
+                        ),
+                    );
+                }
+                Err(write_error) => {
+                    set_backup_status(
+                        weak,
+                        format!("No se pudo copiar ni guardar el diagnóstico: {write_error}"),
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Descargar e instalar la actualización (v0.13). En Windows:
+/// descarga verificada (origen, tamaño y SHA-256), script de
+/// sustitución con copia .bak y relanzado, y la app se cierra para
+/// que el script la reemplace. Fuera de Windows, abre la release.
+fn install_update_clicked(ctx: &AppCtx, #[allow(unused_variables)] weak: &slint::Weak<AppWindow>) {
+    let release = ctx.state.lock().unwrap().update_release.clone();
+    let Some(release) = release else {
+        return;
+    };
+    #[cfg(not(target_os = "windows"))]
+    {
+        open_opgg_url(&release.html_url);
+        ctx.log
+            .log("actualización en un clic solo en Windows; release abierta en el navegador");
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let ctx = ctx.clone();
+        let weak = weak.clone();
+        let _ = weak.upgrade_in_event_loop(|ui| ui.set_update_installing(true));
+        ctx.handle.clone().spawn(async move {
+            let current_exe = match std::env::current_exe() {
+                Ok(path) => path,
+                Err(e) => {
+                    ctx.log
+                        .log(&format!("actualización: sin ruta del ejecutable: {e}"));
+                    let _ = weak.upgrade_in_event_loop(|ui| ui.set_update_installing(false));
+                    return;
+                }
+            };
+            let staging_dir = current_exe
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| ctx.paths.config_dir.clone());
+            match download_and_stage_update(&release, &staging_dir).await {
+                Ok(staged) => {
+                    ctx.log.log(&format!(
+                        "actualización {} descargada y verificada (sha256 {})",
+                        staged.tag, staged.sha256
+                    ));
+                    let script_path = ctx.paths.config_dir.join("update-replace.ps1");
+                    let script =
+                        replacement_script(std::process::id(), &current_exe, &staged.staged_exe);
+                    if let Err(e) = std::fs::write(&script_path, script) {
+                        ctx.log
+                            .log(&format!("actualización: script no escrito: {e}"));
+                        let _ = weak.upgrade_in_event_loop(|ui| ui.set_update_installing(false));
+                        return;
+                    }
+                    use std::os::windows::process::CommandExt;
+                    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                    let spawned = std::process::Command::new("powershell")
+                        .args([
+                            "-NoProfile",
+                            "-ExecutionPolicy",
+                            "Bypass",
+                            "-File",
+                            &script_path.to_string_lossy(),
+                        ])
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .spawn();
+                    match spawned {
+                        Ok(_) => {
+                            ctx.log.log(
+                                "actualización preparada: la app se cierra y el script \
+                                 sustituye el ejecutable y la relanza",
+                            );
+                            let _ = weak.upgrade_in_event_loop(|ui| {
+                                ui.set_update_text(SharedString::from(
+                                    "Actualizando… la app se reiniciará sola.",
+                                ));
+                            });
+                            // Salir de verdad para que el script pueda
+                            // sustituir el ejecutable (la bandeja no debe
+                            // mantener vivo el proceso).
+                            let _ = slint::quit_event_loop();
+                        }
+                        Err(e) => {
+                            ctx.log
+                                .log(&format!("actualización: script no lanzado: {e}"));
+                            let _ =
+                                weak.upgrade_in_event_loop(|ui| ui.set_update_installing(false));
+                        }
+                    }
+                }
+                Err(e) => {
+                    ctx.log.log(&format!("actualización fallida: {e}"));
+                    let _ = weak.upgrade_in_event_loop(move |ui| {
+                        ui.set_update_installing(false);
+                        ui.set_update_text(SharedString::from(
+                            format!("No se pudo descargar la actualización: {e}").as_str(),
+                        ));
+                    });
+                }
+            }
+        });
+    }
+}
+
 /// Comprobación de actualización al arrancar (v0.11): como mucho una
 /// vez al día, sin clave y sin descargar nada. Si la red falla,
 /// silencio en la UI y nota en el registro.
@@ -3258,7 +3619,11 @@ fn maybe_check_for_update(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
                         "actualización disponible: {} ({})",
                         release.tag, release.html_url
                     ));
-                    ctx.state.lock().unwrap().update_url = Some(release.html_url);
+                    {
+                        let mut guard = ctx.state.lock().unwrap();
+                        guard.update_url = Some(release.html_url.clone());
+                        guard.update_release = Some(release);
+                    }
                     let _ = weak.upgrade_in_event_loop(move |ui| {
                         ui.set_update_text(SharedString::from(notice.as_str()));
                     });
@@ -3278,6 +3643,7 @@ fn maybe_check_for_update(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let startup_started = std::time::Instant::now();
     let ui = AppWindow::new()?;
     let paths = Arc::new(app_paths());
     std::fs::create_dir_all(&paths.cache_dir)?;
@@ -3329,6 +3695,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             },
         );
+    }
+
+    // Restauración preparada en la sesión anterior (v0.13): se aplica
+    // antes de cargar ajustes y de abrir el almacén del colector.
+    match apply_pending_restore(&paths.config_dir, &paths.data_dir) {
+        Ok(true) => log.log("copia de seguridad restaurada al arrancar"),
+        Ok(false) => {}
+        Err(e) => log.log(&format!("restauración pendiente no aplicada: {e}")),
     }
 
     // Presets editables: se crea el archivo con el ejemplo la primera vez.
@@ -3412,6 +3786,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ui.set_auto_apply(settings.auto_apply);
     ui.set_auto_collect(settings.auto_collect);
     ui.set_check_updates(settings.check_updates);
+    let font_scale_percent = settings.normalized_font_scale_percent();
+    ui.set_font_scale(font_scale_percent as f32 / 100.0);
+    ui.set_font_scale_label(SharedString::from(
+        format!("{font_scale_percent} %").as_str(),
+    ));
     ui.set_minimize_to_tray(settings.minimize_to_tray);
     ui.set_global_hotkey(settings.global_hotkey);
     ui.set_guardrail_loss_input(SharedString::from(
@@ -4529,6 +4908,59 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     {
         let ctx = ctx.clone();
+        let weak = ui.as_weak();
+        ui.on_install_update_clicked(move || {
+            install_update_clicked(&ctx, &weak);
+        });
+    }
+    {
+        let ctx = ctx.clone();
+        let weak = ui.as_weak();
+        ui.on_export_backup_clicked(move || {
+            export_backup_clicked(&ctx, &weak);
+        });
+    }
+    {
+        let ctx = ctx.clone();
+        let weak = ui.as_weak();
+        ui.on_import_backup_clicked(move || {
+            let raw_path = weak
+                .upgrade()
+                .map(|ui| ui.get_backup_path().to_string())
+                .unwrap_or_default();
+            import_backup_clicked(&ctx, &weak, &raw_path);
+        });
+    }
+    {
+        let ctx = ctx.clone();
+        let weak = ui.as_weak();
+        ui.on_copy_diagnostics_clicked(move || {
+            copy_diagnostics_clicked(&ctx, &weak);
+        });
+    }
+    {
+        let ctx = ctx.clone();
+        let weak = ui.as_weak();
+        ui.on_font_scale_selected(move |label| {
+            let percent = normalize_font_scale_percent(
+                label
+                    .trim()
+                    .trim_end_matches('%')
+                    .trim()
+                    .parse::<u32>()
+                    .unwrap_or(100),
+            );
+            ctx.state.lock().unwrap().settings.font_scale_percent = percent;
+            ctx.save_settings();
+            ctx.log.log(&format!("tamaño de letra {percent} %"));
+            if let Some(ui) = weak.upgrade() {
+                ui.set_font_scale(percent as f32 / 100.0);
+                ui.set_font_scale_label(SharedString::from(format!("{percent} %").as_str()));
+            }
+        });
+    }
+    {
+        let ctx = ctx.clone();
         ui.on_minimize_to_tray_changed(move |enabled| {
             ctx.state.lock().unwrap().settings.minimize_to_tray = enabled;
             ctx.save_settings();
@@ -4705,6 +5137,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     ui.show()?;
+    log.log(&format!(
+        "ventana visible en {} ms desde el arranque",
+        startup_started.elapsed().as_millis()
+    ));
     slint::run_event_loop()?;
     drop(tray);
     #[cfg(windows)]

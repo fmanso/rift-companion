@@ -158,9 +158,10 @@ fuentes— vive plegado a un clic. Diseño y decisiones en
   publican como releases de GitHub con `rift-companion-windows.zip`
   (ejecutable con icono, README y LICENSE; sin instalador). Al arrancar,
   como mucho una vez al día, la app consulta sin clave la última release
-  y, si es más nueva, muestra un aviso discreto con enlace a la release;
-  nunca descarga ni instala nada, y se puede desactivar en Ajustes →
-  Preferencias. Hay icono en la bandeja del sistema (clic para abrir;
+  y, si es más nueva, muestra un aviso discreto; desde la v0.13 ese
+  aviso permite descargar e instalar con un clic (ver el punto de
+  madurez) y nada se descarga sin pulsar. La comprobación se puede
+  desactivar en Ajustes → Preferencias. Hay icono en la bandeja del sistema (clic para abrir;
   menú con Abrir y Salir). Con «Minimizar a la bandeja» activado
   (desactivado por defecto), minimizar o cerrar oculta la ventana y la
   app sigue viva —útil con el colector automático—; salir de verdad es
@@ -182,6 +183,18 @@ fuentes— vive plegado a un clic. Diseño y decisiones en
   parche, solo con muestra n≥50 y etiquetada; sin muestra se dice
   cuánta hay). Sin clave, la tarjeta lo dice en una línea y el análisis
   ya cacheado sigue visible.
+- **Madurez (desde la v0.13)**: el aviso de actualización gana un botón
+  **Descargar e instalar**: descarga el zip de la release oficial,
+  verifica su origen y su digest antes de instalar nada, y solo cuando
+  lo pulsas; «Ver release» y «Ahora no» siguen ahí, y la comprobación
+  se puede desactivar en Preferencias. En Ajustes, tarjeta **Copia y
+  diagnóstico**: exportar una copia de seguridad de la app **sin
+  claves** (ni la de Riot ni la bot password viajan en la copia),
+  restaurar una copia desde su ruta —antes se guarda una copia previa
+  de lo actual y el cambio se aplica al reiniciar— y **Copiar
+  diagnóstico**, un resumen sin claves ni contraseñas para pegarlo al
+  pedir ayuda. Y en Preferencias, **tamaño de letra** 100 % / 110 % /
+  125 % para toda la interfaz, guardado entre sesiones.
 
 ## Compilar en Windows
 
@@ -209,7 +222,11 @@ sigue generando el artefacto `rift-companion-windows` para pruebas.
    coincide con la versión del paquete, pasa los tests, compila en
    Windows, empaqueta el zip y crea la release con notas generadas desde
    los commits desde la etiqueta anterior. Si la etiqueta no coincide,
-   el workflow falla sin publicar nada.
+   el workflow falla sin publicar nada. Si la firma con SignPath está
+   configurada (variables `SIGNPATH_*` del repo), el ejecutable se
+   firma antes de empaquetarlo y hay que aprobar la solicitud en
+   SignPath; si no, la release sale sin firmar y lo dice en el log y en
+   las notas. Alta y detalle en [docs/signing.md](docs/signing.md).
 
 El icono (cristal dorado sobre azul marino) va embebido en el `.exe` y es
 el que muestra la ventana en la barra de tareas. Se regenera con
@@ -293,9 +310,10 @@ de Data Dragon.
   recomendación y la tier list, Data Dragon para iconos y datos
   estáticos, Leaguepedia (`lol.fandom.com`) para datos pro con caché de
   días, la API pública de GitHub (`api.github.com`, solo para saber si
-  hay una release nueva, como mucho una vez al día y desactivable) y,
-  solo si configuras tu clave, la API oficial de Riot
-  (`*.api.riotgames.com`).
+  hay una release nueva, como mucho una vez al día y desactivable, y
+  para bajar el zip de esa release si pulsas «Descargar e instalar»,
+  verificando su origen y su digest) y, solo si configuras tu clave, la
+  API oficial de Riot (`*.api.riotgames.com`).
 - La contraseña del `lockfile` se usa en memoria contra loopback y nunca se
   guarda ni se envía fuera.
 - Ninguna credencial va en el repositorio ni en archivos de la app: tu
@@ -342,6 +360,28 @@ Workspace de Cargo con dos crates:
 Rift Companion no está afiliada ni respaldada por Riot Games, OP.GG ni Leaguepedia/Fandom.
 League of Legends es una marca de Riot Games, Inc. La API local del cliente
 (LCU) no tiene soporte oficial garantizado y puede cambiar sin aviso.
+
+## Code signing policy
+
+**Estado actual: las releases se publican sin firmar.** El workflow de
+release ya está preparado para firmar con SignPath, pero el alta en
+SignPath Foundation aún no está completada; hasta entonces, cada
+release lo indica en sus notas. Esta sección describe la política que
+regirá cuando la firma esté activa (pasos y detalle en
+[docs/signing.md](docs/signing.md)):
+
+- Free code signing provided by [SignPath.io](https://about.signpath.io),
+  certificate by [SignPath Foundation](https://signpath.org).
+- Solo se firma `rift-companion.exe`, construido por GitHub Actions
+  desde el código de este repositorio en runners alojados por GitHub.
+  Nunca se firman binarios de terceros ni compilaciones locales.
+- Cada release firmada requiere aprobación manual en SignPath de una
+  persona aprobadora antes de publicarse; el CI solo envía la
+  solicitud.
+- Roles: autores, revisores y aprobadores son responsabilidad del
+  mantenedor del proyecto; las contribuciones de quien no sea
+  committer pasan revisión del mantenedor antes de integrarse. Todas
+  las personas del equipo usan MFA en GitHub y en SignPath.
 
 ## Licencia
 

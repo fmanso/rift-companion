@@ -3,7 +3,9 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 /// Registro de diagnóstico en un archivo local, con marcas de tiempo UTC.
-/// Solo eventos de la app: nunca contraseñas ni datos del lockfile.
+/// Solo eventos de la app: cada evento pasa por
+/// [`crate::diagnostics::sanitize`] antes de escribirse, así que ni
+/// un error de red con la clave dentro deja secretos en disco.
 #[derive(Debug)]
 pub struct DiagLog {
     path: PathBuf,
@@ -26,7 +28,7 @@ impl DiagLog {
         let line = format!(
             "{} {}\n",
             format_timestamp_utc(crate::model::now_unix()),
-            event
+            crate::diagnostics::sanitize(event)
         );
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(parent) = self.path.parent() {
@@ -83,6 +85,20 @@ mod tests {
         assert_eq!(content.lines().count(), 2);
         assert!(content.contains("arranque"));
         assert!(content.contains("420"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn log_sanitizes_secrets_before_writing() {
+        let dir =
+            std::env::temp_dir().join(format!("rift-diag-sanitize-test-{}", std::process::id()));
+        let path = dir.join("rift-companion.log");
+        let log = DiagLog::new(path.clone());
+        log.log("fallo RGAPI-secreto-total con password=hunter2");
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(!content.contains("secreto-total"), "{content}");
+        assert!(!content.contains("hunter2"), "{content}");
+        assert!(content.contains("[redactado]"), "{content}");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

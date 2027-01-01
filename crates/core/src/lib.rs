@@ -5,11 +5,13 @@
 
 #![recursion_limit = "256"]
 
+pub mod backup;
 pub mod cache;
 pub mod collector;
 pub mod coverage;
 pub mod datadragon;
 pub mod diag;
+pub mod diagnostics;
 pub mod draft;
 pub mod error;
 pub mod lcu;
@@ -29,6 +31,7 @@ pub mod settings;
 pub mod store;
 pub mod update;
 pub mod variants;
+pub mod zipfile;
 
 pub use error::{CoreError, CoreResult};
 pub use model::{

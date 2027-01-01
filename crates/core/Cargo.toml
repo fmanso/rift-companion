@@ -1,6 +1,6 @@
 [package]
 name = "rift-core"
-version = "0.12.0"
+version = "0.13.0"
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
@@ -25,6 +25,12 @@ keyring = { version = "3", features = [
 ] }
 # SQLite embebido para los agregados del colector local.
 rusqlite = { version = "0.41", features = ["bundled"] }
+# ZIP mínimo propio (zipfile.rs): flate2 solo para inflar entradas
+# deflate de zips ajenos (release de GitHub, copias de seguridad) y
+# sha2 para verificar el digest del asset de actualización. Ambas ya
+# venían como transitivas; se declaran directas sin features extra.
+flate2 = { version = "1.2", default-features = false, features = ["rust_backend"] }
+sha2 = "0.10"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt"] }

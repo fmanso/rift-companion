@@ -59,7 +59,7 @@ pub struct AppSettings {
     #[serde(default)]
     pub fandom_username: String,
     /// Comprobar al arrancar si hay una release nueva en GitHub
-    /// (v0.11). Activado por defecto; solo avisa, no descarga nada.
+    /// (v0.11). Activado por defecto; avisa y, si el usuario pulsa, descarga e instala verificando origen y digest.
     #[serde(default = "default_true")]
     pub check_updates: bool,
     /// Última comprobación de actualización (unix), para no repetirla
@@ -75,6 +75,25 @@ pub struct AppSettings {
     /// solo Windows). Activado por defecto.
     #[serde(default = "default_true")]
     pub global_hotkey: bool,
+    /// Escala de letra de la interfaz en porcentaje (v0.13). Solo
+    /// valen los valores de [`FONT_SCALE_PERCENTS`]; cualquier otro
+    /// se normaliza a 100 al cargar (ver
+    /// [`normalize_font_scale_percent`]).
+    #[serde(default = "default_font_scale_percent")]
+    pub font_scale_percent: u32,
+}
+
+/// Escalas de letra válidas, en porcentaje.
+pub const FONT_SCALE_PERCENTS: [u32; 3] = [100, 110, 125];
+
+/// Devuelve la escala si es una de las válidas; cualquier otro valor
+/// (archivo editado a mano, versión futura…) cae a 100.
+pub fn normalize_font_scale_percent(value: u32) -> u32 {
+    if FONT_SCALE_PERCENTS.contains(&value) {
+        value
+    } else {
+        100
+    }
 }
 
 fn default_platform() -> String {
@@ -91,6 +110,9 @@ fn default_queue() -> i64 {
 }
 fn default_true() -> bool {
     true
+}
+fn default_font_scale_percent() -> u32 {
+    100
 }
 
 impl Default for AppSettings {
@@ -112,16 +134,25 @@ impl Default for AppSettings {
             last_update_check_unix: 0,
             minimize_to_tray: false,
             global_hotkey: true,
+            font_scale_percent: default_font_scale_percent(),
         }
     }
 }
 
 impl AppSettings {
     pub fn load(path: &Path) -> Self {
-        std::fs::read_to_string(path)
+        let mut settings: Self = std::fs::read_to_string(path)
             .ok()
             .and_then(|content| serde_json::from_str(&content).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        settings.font_scale_percent = normalize_font_scale_percent(settings.font_scale_percent);
+        settings
+    }
+
+    /// Escala de letra ya normalizada (100, 110 o 125), aunque el
+    /// campo se haya tocado en memoria con otro valor.
+    pub fn normalized_font_scale_percent(&self) -> u32 {
+        normalize_font_scale_percent(self.font_scale_percent)
     }
 
     pub fn save(&self, path: &Path) -> CoreResult<()> {
@@ -277,5 +308,47 @@ mod tests {
         assert_eq!(settings.last_update_check_unix, 0);
         assert!(!settings.minimize_to_tray);
         assert!(settings.global_hotkey);
+        assert_eq!(settings.font_scale_percent, 100);
+    }
+
+    #[test]
+    fn font_scale_persists_and_normalizes() {
+        // Solo 100/110/125 son válidos; el resto cae a 100.
+        assert_eq!(FONT_SCALE_PERCENTS, [100, 110, 125]);
+        for valid in FONT_SCALE_PERCENTS {
+            assert_eq!(normalize_font_scale_percent(valid), valid);
+        }
+        for invalid in [0, 90, 115, 150, u32::MAX] {
+            assert_eq!(normalize_font_scale_percent(invalid), 100);
+        }
+
+        let dir = std::env::temp_dir().join(format!("rift-font-scale-test-{}", std::process::id()));
+        let path = dir.join("settings.json");
+
+        // Una escala válida se guarda y se recupera tal cual.
+        let settings = AppSettings {
+            font_scale_percent: 125,
+            ..Default::default()
+        };
+        assert_eq!(settings.normalized_font_scale_percent(), 125);
+        settings.save(&path).unwrap();
+        assert_eq!(AppSettings::load(&path).font_scale_percent, 125);
+
+        // Un valor fuera de la lista en el archivo se normaliza a 100
+        // al cargar, sin tirar el resto de ajustes.
+        std::fs::write(
+            &path,
+            r#"{"font_scale_percent": 150, "platform_id": "euw1"}"#,
+        )
+        .unwrap();
+        let loaded = AppSettings::load(&path);
+        assert_eq!(loaded.font_scale_percent, 100);
+        assert_eq!(loaded.platform_id, "euw1");
+
+        // Un archivo antiguo sin el campo usa el defecto, 100.
+        std::fs::write(&path, r#"{"platform_id": "euw1"}"#).unwrap();
+        assert_eq!(AppSettings::load(&path).font_scale_percent, 100);
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

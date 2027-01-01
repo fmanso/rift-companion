@@ -938,6 +938,12 @@ mod tests {
         assert!(!is_rate_limit_response(&other));
         assert!(parse_cargo_rows(&other).is_err());
         assert!(parse_cargo_rows(&json!({"nope": 1})).is_err());
+        // Un vacío legítimo no es un error: cargoquery vacío da cero
+        // filas, distinto de cualquier respuesta de error de arriba.
+        assert_eq!(
+            parse_cargo_rows(&json!({"cargoquery": []})).unwrap().len(),
+            0
+        );
     }
 
     #[test]
@@ -958,6 +964,11 @@ mod tests {
         assert_eq!(spacing_wait_ms(Some(1000), 9000, 6000), 0);
         assert_eq!(rate_limit_backoff_secs(0), 30);
         assert_eq!(rate_limit_backoff_secs(1), 60);
+        assert_eq!(rate_limit_backoff_secs(2), 120);
+        assert_eq!(rate_limit_backoff_secs(3), 240);
+        // Crece de forma monótona hasta el techo de 5 min y no lo pasa.
+        let backoffs: Vec<u64> = (0..=10).map(rate_limit_backoff_secs).collect();
+        assert!(backoffs.windows(2).all(|pair| pair[0] <= pair[1]));
         assert_eq!(rate_limit_backoff_secs(10), 300);
         assert_eq!(url_encode("a b'c"), "a%20b%27c");
     }

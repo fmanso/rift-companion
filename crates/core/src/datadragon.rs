@@ -520,4 +520,51 @@ mod tests {
         assert!(wukong.physical_weight() > 0.5);
         assert!(dd.champion_profile(999999).is_none());
     }
+
+    /// Caos de fuente: con la red muerta se sirve la caché vieja en
+    /// disco; sin caché (o con caché corrupta), error claro.
+    #[tokio::test]
+    async fn chaos_dead_url_falls_back_to_stale_cache() {
+        let dir = std::env::temp_dir().join(format!("rift-dd-chaos-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("champion.json");
+        std::fs::write(&path, r#"{"data":{"Ahri":{"key":"103"}}}"#).unwrap();
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        // TTL cero: la caché siempre está caducada y se intenta la red.
+        let value = fetch_cached(
+            &client,
+            "http://127.0.0.1:1/champion.json",
+            &path,
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+        assert_eq!(value["data"]["Ahri"]["key"], json!("103"));
+
+        // Sin caché en disco: error, no un JSON vacío inventado.
+        let missing = dir.join("no-existe.json");
+        assert!(fetch_cached(
+            &client,
+            "http://127.0.0.1:1/champion.json",
+            &missing,
+            Duration::ZERO,
+        )
+        .await
+        .is_err());
+
+        // Caché corrupta tampoco salva: error.
+        std::fs::write(&path, "esto no es json").unwrap();
+        assert!(fetch_cached(
+            &client,
+            "http://127.0.0.1:1/champion.json",
+            &path,
+            Duration::ZERO,
+        )
+        .await
+        .is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
