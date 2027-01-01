@@ -59,6 +59,10 @@ es donde la app vive, había que buscar la build entre el ruido.
 - Sesión de hoy (W-L, racha, LP neto, últimas partidas) y última
   partida.
 - Gráfica de LP de 30 días y panel de tu pool.
+- Análisis postpartida (v0.12): selector de las últimas 5 partidas,
+  gráfica de diferencia de oro con cero y marcas de objetivos, lectura
+  breve por reglas a la vista y detalle plegado (rival de línea,
+  objetivos, comparación con tu bracket local n≥50).
 - Meta (v0.9): tier list OP.GG por rol con selector, pool destacada
   con ★ y aviso de cambios de parche solo al cambiar de parche.
 - Pro · tu pool (v0.9): resumen profesional por campeón de la pool
@@ -144,6 +148,7 @@ La build es una secuencia de compra, no una lista de objetos finales:
 | Pro (v0.9) | Tarjeta «Pro · tu pool» en Progreso + variante Pro del selector solo con build reciente y completa; credenciales en Ajustes |
 | Perfil personal | «Tú con este campeón» en Partida |
 | Sesión, gráfica LP, panel de pool, postpartida | Progreso |
+| Análisis postpartida profundo (v0.12) | Tarjeta en Progreso con selector de últimas 5, gráfica de oro y detalle plegado |
 | Ajustes Riot (clave, plataforma, Riot ID) | Ajustes |
 | Colector y pool editable | Ajustes |
 | Colector automático y cobertura (v0.10) | Ajustes → Colector local: casilla + estado discreto (última/próxima tanda) y panel de cobertura con barras n=50/n=500, parche anterior y estimación solo con ritmo observado |

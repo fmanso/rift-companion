@@ -168,6 +168,21 @@ fuentes— vive plegado a un clic. Diseño y decisiones en
   ventana, solo en Windows y desactivable en Preferencias; si otra app
   ya usa la combinación, queda anotado en el registro y todo sigue igual.
 
+- **Análisis postpartida profundo (v0.12, con clave)**: en Progreso,
+  tarjeta con selector entre tus últimas 5 partidas ranked. Descarga la
+  timeline de la partida elegida una vez y guarda el análisis derivado
+  en local (nunca la timeline cruda, que trae PUUIDs ajenos): gráfica de
+  diferencia de oro de equipos por minuto con el cero marcado y marcas
+  de objetivos, lectura breve por reglas con solo hechos de los datos
+  (oro contra tu rival al 15, muertes tempranas, dragones, primer
+  Barón, remontadas) y detalle plegado con tú contra tu rival de línea
+  al 10/15/20/final, minutos de asesinatos y muertes, objetivos con su
+  minuto y comparación con tu bracket local (CS/min, daño/min, KDA y
+  oro al 15 contra la media de tu colector para ese campeón+rol+modo+
+  parche, solo con muestra n≥50 y etiquetada; sin muestra se dice
+  cuánta hay). Sin clave, la tarjeta lo dice en una línea y el análisis
+  ya cacheado sigue visible.
+
 ## Compilar en Windows
 
 Requisitos: [Rust](https://rustup.rs) estable. No hace falta nada más: la

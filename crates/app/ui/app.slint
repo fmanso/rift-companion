@@ -718,6 +718,7 @@ export component AppWindow inherits Window {
     property <bool> show-draft-detail: false;
     property <bool> show-synergies: false;
     property <bool> show-skill-sequence: false;
+    property <bool> show-postgame-detail: false;
 
     in property <string> connection-status: "Buscando el cliente de League…";
     in property <bool> client-connected: false;
@@ -785,6 +786,22 @@ export component AppWindow inherits Window {
     in property <string> lp-graph-min-label: "";
     in property <string> pool-panel-note: "";
     in property <[string]> pool-panel-lines;
+    // Análisis postpartida (v0.12).
+    in property <[string]> postgame-match-labels;
+    in property <int> postgame-selected-index: 0;
+    in property <string> postgame-analysis-title: "";
+    in property <string> postgame-analysis-note: "";
+    in property <[string]> postgame-reading-lines;
+    in property <[string]> postgame-lane-lines;
+    in property <[string]> postgame-objective-lines;
+    in property <[string]> postgame-bracket-lines;
+    in property <string> postgame-bracket-note: "";
+    in property <string> gold-graph-commands: "";
+    in property <string> gold-zero-commands: "";
+    in property <string> gold-marks-commands: "";
+    in property <string> gold-max-label: "";
+    in property <string> gold-min-label: "";
+    in property <string> gold-final-label: "";
     in property <string> meta-role-label: "Jungla";
     in property <string> meta-note: "";
     in property <[string]> meta-lines;
@@ -853,6 +870,7 @@ export component AppWindow inherits Window {
     callback auto-apply-changed(bool);
     callback variant-selected(int);
     callback session-mode-selected(string);
+    callback postgame-match-selected(int);
     callback save-guardrail-clicked();
     callback meta-role-selected(string);
     callback save-fandom-clicked();
@@ -1438,6 +1456,140 @@ export component AppWindow inherits Window {
                                             body: "Define tu pool en Ajustes y juega con ella.";
                                         }
                                         for line in root.pool-panel-lines: Muted { text: line; }
+                                    }
+                                }
+                            }
+
+
+                            // Análisis postpartida profundo (v0.12).
+                            Card {
+                                SectionTitle { text: "Análisis postpartida"; }
+                                if root.postgame-match-labels.length > 1: HorizontalLayout {
+                                    spacing: 4px;
+                                    for label[index] in root.postgame-match-labels: SegmentedButton {
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+                                        label: label;
+                                        active: root.postgame-selected-index == index;
+                                        clicked => { root.postgame-match-selected(index); }
+                                    }
+                                }
+                                if root.postgame-analysis-title != "": Body {
+                                    text: root.postgame-analysis-title;
+                                    font-size: 15px;
+                                    font-weight: 700;
+                                }
+                                if root.postgame-analysis-note != "": Caption {
+                                    text: root.postgame-analysis-note;
+                                }
+                                if root.gold-graph-commands != "": HorizontalLayout {
+                                    spacing: 14px;
+                                    alignment: start;
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+                                        spacing: 4px;
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            Caption { text: root.gold-max-label; }
+                                            Caption { text: root.gold-min-label; }
+                                            Caption { text: root.gold-final-label; }
+                                        }
+                                        Rectangle {
+                                            height: 130px;
+                                            border-radius: 10px;
+                                            background: #081728;
+                                            border-width: 1px;
+                                            border-color: Theme.border;
+                                            Path {
+                                                width: parent.width;
+                                                height: parent.height;
+                                                viewbox-x: 0;
+                                                viewbox-y: 0;
+                                                viewbox-width: 220;
+                                                viewbox-height: 40;
+                                                stroke: Theme.text-2;
+                                                stroke-width: 1px;
+                                                fill: transparent;
+                                                commands: root.gold-zero-commands;
+                                            }
+                                            Path {
+                                                width: parent.width;
+                                                height: parent.height;
+                                                viewbox-x: 0;
+                                                viewbox-y: 0;
+                                                viewbox-width: 220;
+                                                viewbox-height: 40;
+                                                stroke: Theme.gold;
+                                                stroke-width: 2px;
+                                                fill: transparent;
+                                                commands: root.gold-graph-commands;
+                                            }
+                                            Path {
+                                                width: parent.width;
+                                                height: parent.height;
+                                                viewbox-x: 0;
+                                                viewbox-y: 0;
+                                                viewbox-width: 220;
+                                                viewbox-height: 40;
+                                                stroke: Theme.teal;
+                                                stroke-width: 2px;
+                                                fill: transparent;
+                                                commands: root.gold-marks-commands;
+                                            }
+                                        }
+                                        Caption {
+                                            text: "Diferencia de oro de equipos · marcas: objetivos (abajo tuyos, arriba rival)";
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+                                        spacing: 6px;
+                                        for line in root.postgame-reading-lines: Body { text: line; }
+                                    }
+                                }
+                                if root.gold-graph-commands != "": VerticalLayout {
+                                    spacing: 6px;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        alignment: start;
+                                        SecondaryButton {
+                                            label: root.show-postgame-detail ? "Ocultar detalle" : "Ver detalle";
+                                            clicked => { root.show-postgame-detail = !root.show-postgame-detail; }
+                                        }
+                                    }
+                                    if root.show-postgame-detail: VerticalLayout {
+                                        spacing: 10px;
+                                        HorizontalLayout {
+                                            spacing: 14px;
+                                            alignment: start;
+                                            VerticalLayout {
+                                                horizontal-stretch: 1;
+                                                min-width: 0px;
+                                                spacing: 4px;
+                                                Label { text: "CONTRA TU RIVAL DE LÍNEA"; }
+                                                for line in root.postgame-lane-lines: Muted { text: line; }
+                                            }
+                                            VerticalLayout {
+                                                horizontal-stretch: 1;
+                                                min-width: 0px;
+                                                spacing: 4px;
+                                                Label { text: "OBJETIVOS"; }
+                                                if root.postgame-objective-lines.length == 0: Muted {
+                                                    text: "Sin objetivos registrados.";
+                                                }
+                                                for line in root.postgame-objective-lines: Muted { text: line; }
+                                            }
+                                        }
+                                        VerticalLayout {
+                                            spacing: 4px;
+                                            Label { text: "CONTRA TU BRACKET"; }
+                                            for line in root.postgame-bracket-lines: Muted { text: line; }
+                                            if root.postgame-bracket-note != "": Caption {
+                                                text: root.postgame-bracket-note;
+                                            }
+                                        }
                                     }
                                 }
                             }

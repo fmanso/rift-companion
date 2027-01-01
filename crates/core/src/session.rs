@@ -198,6 +198,10 @@ pub struct PersonalMatch {
     pub ended_at_unix: i64,
     pub enemy_champion_id: Option<i64>,
     pub enemy_champion_name: Option<String>,
+    /// Parche de la partida («16.24»), para comparar con tu bracket
+    /// local del mismo parche. `None` en partidas guardadas antes de
+    /// la v0.12.
+    pub patch: Option<String>,
 }
 
 impl PersonalMatch {
@@ -221,6 +225,7 @@ impl PersonalMatch {
             ended_at_unix: detail.game_end_unix(),
             enemy_champion_id: enemy.map(|p| p.champion_id),
             enemy_champion_name: enemy.map(|p| p.champion_name.clone()),
+            patch: detail.patch.clone(),
         })
     }
 
@@ -554,6 +559,7 @@ mod tests {
             ended_at_unix,
             enemy_champion_id: Some(64),
             enemy_champion_name: Some("Lee Sin".into()),
+            patch: Some("16.24".into()),
         }
     }
 

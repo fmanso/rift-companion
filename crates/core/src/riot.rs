@@ -354,14 +354,92 @@ pub struct ParticipantTimeline {
     pub purchase_order: Vec<i64>,
 }
 
+/// Foto de un participante en un frame de la timeline (cada minuto).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FrameParticipant {
+    pub participant_id: i64,
+    pub total_gold: i64,
+    /// Súbditos de línea + jungla.
+    pub cs: i64,
+    pub xp: i64,
+    pub level: i64,
+}
+
+/// Un frame de la timeline: timestamp y foto de los 10 participantes.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TimelineFrame {
+    pub timestamp_ms: i64,
+    pub participants: Vec<FrameParticipant>,
+}
+
+impl TimelineFrame {
+    pub fn participant(&self, participant_id: i64) -> Option<&FrameParticipant> {
+        self.participants
+            .iter()
+            .find(|p| p.participant_id == participant_id)
+    }
+}
+
+/// Evento relevante de la timeline para el análisis postpartida:
+/// asesinatos entre campeones y objetivos. El resto de eventos
+/// (compras, habilidades) ya se resume en `ParticipantTimeline`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TimelineEvent {
+    pub timestamp_ms: i64,
+    /// CHAMPION_KILL, ELITE_MONSTER_KILL o BUILDING_KILL.
+    pub kind: String,
+    pub killer_id: i64,
+    pub victim_id: i64,
+    pub assisting_ids: Vec<i64>,
+    /// Equipo que se llevó el objetivo (killerTeamId), si vino.
+    pub killer_team_id: i64,
+    /// DRAGON, BARON_NASHOR, RIFTHERALD, HORDE, ATAKHAN…
+    pub monster_type: String,
+    /// FIRE_DRAGON, EARTH_DRAGON… cuando aplica.
+    pub monster_sub_type: String,
+    /// TOWER_BUILDING o INHIBITOR_BUILDING.
+    pub building_type: String,
+    /// teamId del evento: en BUILDING_KILL es el equipo dueño del
+    /// edificio destruido, no el que lo tiró.
+    pub team_id: i64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MatchTimeline {
     pub participants: Vec<ParticipantTimeline>,
+    /// participantId (1..10) -> puuid, tal como lo declara la timeline.
+    pub puuid_by_participant_id: Vec<(i64, String)>,
+    pub frames: Vec<TimelineFrame>,
+    pub events: Vec<TimelineEvent>,
 }
 
 impl MatchTimeline {
     pub fn for_puuid(&self, puuid: &str) -> Option<&ParticipantTimeline> {
         self.participants.iter().find(|p| p.puuid == puuid)
+    }
+
+    pub fn participant_id_of(&self, puuid: &str) -> Option<i64> {
+        self.puuid_by_participant_id
+            .iter()
+            .find(|(_, p)| p == puuid)
+            .map(|(id, _)| *id)
+    }
+
+    pub fn puuid_of(&self, participant_id: i64) -> Option<&str> {
+        self.puuid_by_participant_id
+            .iter()
+            .find(|(id, _)| *id == participant_id)
+            .map(|(_, puuid)| puuid.as_str())
+    }
+
+    /// Frame más cercano a un minuto dado sin pasarse (o el primero si
+    /// todos son posteriores). `None` si la timeline no trae frames.
+    pub fn frame_at_minute(&self, minute: i64) -> Option<&TimelineFrame> {
+        let target_ms = minute.max(0) * 60_000;
+        self.frames
+            .iter()
+            .rfind(|frame| frame.timestamp_ms <= target_ms)
+            .or_else(|| self.frames.first())
     }
 }
 
@@ -964,12 +1042,81 @@ pub fn parse_match_timeline(value: &Value) -> MatchTimeline {
         }
     }
     let mut by_puuid: std::collections::HashMap<String, ParticipantTimeline> = Default::default();
+    let mut frames_out: Vec<TimelineFrame> = Vec::new();
+    let mut events_out: Vec<TimelineEvent> = Vec::new();
     if let Some(frames) = info.and_then(|i| i.get("frames")).and_then(Value::as_array) {
         for frame in frames {
+            // Foto por minuto de los 10 participantes.
+            if let Some(participant_frames) =
+                frame.get("participantFrames").and_then(Value::as_object)
+            {
+                let mut participants: Vec<FrameParticipant> = participant_frames
+                    .values()
+                    .filter_map(|value| {
+                        Some(FrameParticipant {
+                            participant_id: value.get("participantId")?.as_i64()?,
+                            total_gold: value.get("totalGold").and_then(Value::as_i64).unwrap_or(0),
+                            cs: value
+                                .get("minionsKilled")
+                                .and_then(Value::as_i64)
+                                .unwrap_or(0)
+                                + value
+                                    .get("jungleMinionsKilled")
+                                    .and_then(Value::as_i64)
+                                    .unwrap_or(0),
+                            xp: value.get("xp").and_then(Value::as_i64).unwrap_or(0),
+                            level: value.get("level").and_then(Value::as_i64).unwrap_or(0),
+                        })
+                    })
+                    .collect();
+                participants.sort_by_key(|p| p.participant_id);
+                if !participants.is_empty() {
+                    frames_out.push(TimelineFrame {
+                        timestamp_ms: frame.get("timestamp").and_then(Value::as_i64).unwrap_or(0),
+                        participants,
+                    });
+                }
+            }
             let Some(events) = frame.get("events").and_then(Value::as_array) else {
                 continue;
             };
             for event in events {
+                // Eventos para el análisis postpartida.
+                if let Some(kind @ ("CHAMPION_KILL" | "ELITE_MONSTER_KILL" | "BUILDING_KILL")) =
+                    event.get("type").and_then(Value::as_str)
+                {
+                    events_out.push(TimelineEvent {
+                        timestamp_ms: event.get("timestamp").and_then(Value::as_i64).unwrap_or(0),
+                        kind: kind.to_string(),
+                        killer_id: event.get("killerId").and_then(Value::as_i64).unwrap_or(0),
+                        victim_id: event.get("victimId").and_then(Value::as_i64).unwrap_or(0),
+                        assisting_ids: event
+                            .get("assistingParticipantIds")
+                            .and_then(Value::as_array)
+                            .map(|ids| ids.iter().filter_map(Value::as_i64).collect())
+                            .unwrap_or_default(),
+                        killer_team_id: event
+                            .get("killerTeamId")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0),
+                        monster_type: event
+                            .get("monsterType")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                        monster_sub_type: event
+                            .get("monsterSubType")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                        building_type: event
+                            .get("buildingType")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                        team_id: event.get("teamId").and_then(Value::as_i64).unwrap_or(0),
+                    });
+                }
                 let Some(participant_id) = event.get("participantId").and_then(Value::as_i64)
                 else {
                     continue;
@@ -1014,8 +1161,15 @@ pub fn parse_match_timeline(value: &Value) -> MatchTimeline {
             }
         }
     }
+    frames_out.sort_by_key(|frame| frame.timestamp_ms);
+    events_out.sort_by_key(|event| event.timestamp_ms);
+    let mut puuid_by_participant_id: Vec<(i64, String)> = puuid_by_id.into_iter().collect();
+    puuid_by_participant_id.sort_by_key(|(id, _)| *id);
     MatchTimeline {
         participants: by_puuid.into_values().collect(),
+        puuid_by_participant_id,
+        frames: frames_out,
+        events: events_out,
     }
 }
 

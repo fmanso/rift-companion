@@ -15,6 +15,7 @@ use crate::error::{CoreError, CoreResult};
 use crate::model::{
     is_boots, now_unix, CounterEntry, RankedMode, Recommendation, RecommendationSource, Role,
 };
+use crate::postgame::{BracketStats, PostGameAnalysis};
 use crate::riot::{MatchDetail, MatchTimeline};
 use crate::session::{LeagueSnapshot, PersonalMatch};
 use rusqlite::{params, Connection};
@@ -343,6 +344,23 @@ fn db_error(e: rusqlite::Error) -> CoreError {
     CoreError::msg(format!("almacén local del colector: {e}"))
 }
 
+/// Añade una columna si la tabla aún no la tiene (migraciones suaves
+/// sobre bases creadas por versiones anteriores).
+fn ensure_column(conn: &Connection, table: &str, column: &str, decl: &str) -> CoreResult<()> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(db_error)?;
+    let columns = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(db_error)?;
+    let exists = columns.flatten().any(|name| name == column);
+    if !exists {
+        conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"))
+            .map_err(db_error)?;
+    }
+    Ok(())
+}
+
 /// Una tanda del colector ya terminada, para cadencia automática,
 /// estado discreto y estimación de tandas restantes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -462,9 +480,29 @@ impl Store {
                 sample_before INTEGER NOT NULL,
                 sample_after INTEGER NOT NULL,
                 PRIMARY KEY (run_id, champion_id, role)
+            );
+            CREATE TABLE IF NOT EXISTS postgame_analyses (
+                match_id TEXT PRIMARY KEY,
+                analysis_json TEXT NOT NULL,
+                fetched_at INTEGER NOT NULL
             );",
         )
         .map_err(db_error)?;
+        // Migraciones v0.12: estadísticas de rendimiento por observación
+        // (comparación con tu bracket) y parche en tus partidas. Las
+        // filas antiguas quedan con NULL y no cuentan en las medias.
+        for (table, column, decl) in [
+            ("observations", "kills", "INTEGER"),
+            ("observations", "deaths", "INTEGER"),
+            ("observations", "assists", "INTEGER"),
+            ("observations", "cs", "INTEGER"),
+            ("observations", "damage_to_champions", "INTEGER"),
+            ("observations", "duration_secs", "INTEGER"),
+            ("observations", "gold_at_15", "INTEGER"),
+            ("personal_matches", "patch", "TEXT"),
+        ] {
+            ensure_column(&conn, table, column, decl)?;
+        }
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -526,12 +564,25 @@ impl Store {
                 .copied()
                 .filter(|id| *id != 0)
                 .collect();
+            // Oro al 15 desde la timeline, si la hubo (comparación con
+            // tu bracket en el análisis postpartida).
+            let gold_at_15 = timeline.and_then(|timeline| {
+                let participant_id = timeline.participant_id_of(&participant.puuid)?;
+                timeline
+                    .frame_at_minute(15)
+                    .filter(|_| detail.game_duration_secs >= 15 * 60)
+                    .and_then(|frame| frame.participant(participant_id))
+                    .map(|frame| frame.total_gold)
+            });
             tx.execute(
                 "INSERT INTO observations
                  (match_id, champion_id, role, queue_id, patch, win,
                   primary_style_id, sub_style_id, rune_ids, spell_ids, item_ids,
-                  enemy_champion_id, skill_sequence, purchase_order)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                  enemy_champion_id, skill_sequence, purchase_order,
+                  kills, deaths, assists, cs, damage_to_champions,
+                  duration_secs, gold_at_15)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+                         ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
                 params![
                     detail.match_id,
                     participant.champion_id,
@@ -547,6 +598,13 @@ impl Store {
                     enemy,
                     skill_sequence,
                     purchase_order,
+                    participant.kills,
+                    participant.deaths,
+                    participant.assists,
+                    participant.cs(),
+                    participant.damage_to_champions,
+                    detail.game_duration_secs,
+                    gold_at_15,
                 ],
             )
             .map_err(db_error)?;
@@ -878,8 +936,8 @@ impl Store {
             "INSERT INTO personal_matches
              (match_id, mode, champion_id, champion_name, role, win, kills,
               deaths, assists, cs, damage_to_champions, duration_secs,
-              ended_at, enemy_champion_id, enemy_champion_name)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+              ended_at, enemy_champion_id, enemy_champion_name, patch)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
              ON CONFLICT(match_id) DO UPDATE SET
               mode = excluded.mode, champion_id = excluded.champion_id,
               champion_name = excluded.champion_name, role = excluded.role,
@@ -890,7 +948,8 @@ impl Store {
               duration_secs = excluded.duration_secs,
               ended_at = excluded.ended_at,
               enemy_champion_id = excluded.enemy_champion_id,
-              enemy_champion_name = excluded.enemy_champion_name",
+              enemy_champion_name = excluded.enemy_champion_name,
+              patch = excluded.patch",
             params![
                 game.match_id,
                 game.mode.slug(),
@@ -907,6 +966,7 @@ impl Store {
                 game.ended_at_unix,
                 game.enemy_champion_id,
                 game.enemy_champion_name,
+                game.patch,
             ],
         );
     }
@@ -928,7 +988,7 @@ impl Store {
             "SELECT match_id, mode, champion_id, champion_name, role, win,
                     kills, deaths, assists, cs, damage_to_champions,
                     duration_secs, ended_at, enemy_champion_id,
-                    enemy_champion_name
+                    enemy_champion_name, patch
              FROM personal_matches
              ORDER BY ended_at DESC, match_id DESC
              LIMIT ?1",
@@ -953,6 +1013,7 @@ impl Store {
                 row.get::<_, i64>(12)?,
                 row.get::<_, Option<i64>>(13)?,
                 row.get::<_, Option<String>>(14)?,
+                row.get::<_, Option<String>>(15)?,
             ))
         });
         let mut matches = Vec::new();
@@ -974,6 +1035,7 @@ impl Store {
                     ended_at,
                     enemy_id,
                     enemy_name,
+                    patch,
                 ) = row;
                 matches.push(PersonalMatch {
                     match_id,
@@ -998,6 +1060,7 @@ impl Store {
                     ended_at_unix: ended_at,
                     enemy_champion_id: enemy_id,
                     enemy_champion_name: enemy_name,
+                    patch,
                 });
             }
         }
@@ -1022,6 +1085,82 @@ impl Store {
             "INSERT OR IGNORE INTO guardrail_alerts (day_start, kind, threshold)
              VALUES (?1, ?2, ?3)",
             params![day_start_unix, kind, threshold as i64],
+        );
+    }
+
+    /// Medias de tu bracket local para un campeón+rol+modo+parche,
+    /// desde las observaciones del colector con estadísticas (v0.12).
+    /// Las observaciones antiguas sin estadísticas no cuentan.
+    pub fn bracket_stats(
+        &self,
+        champion_id: i64,
+        role: Role,
+        mode: RankedMode,
+        patch: &str,
+    ) -> BracketStats {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let row = conn.query_row(
+            "SELECT COUNT(*),
+                    AVG(cs * 60.0 / duration_secs),
+                    AVG(damage_to_champions * 60.0 / duration_secs),
+                    AVG((kills + assists) * 1.0 / MAX(deaths, 1)),
+                    AVG(gold_at_15),
+                    COUNT(gold_at_15)
+             FROM observations
+             WHERE champion_id = ?1 AND role = ?2 AND queue_id = ?3 AND patch = ?4
+               AND duration_secs > 0 AND cs IS NOT NULL",
+            params![champion_id, role.slug(), mode.queue_id(), patch],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Option<f64>>(1)?,
+                    row.get::<_, Option<f64>>(2)?,
+                    row.get::<_, Option<f64>>(3)?,
+                    row.get::<_, Option<f64>>(4)?,
+                    row.get::<_, i64>(5)?,
+                ))
+            },
+        );
+        match row {
+            Ok((games, cs, damage, kda, gold, gold_games)) => BracketStats {
+                games: games.max(0) as u64,
+                cs_per_min: cs.unwrap_or(0.0),
+                damage_per_min: damage.unwrap_or(0.0),
+                kda: kda.unwrap_or(0.0),
+                gold_at_15: gold,
+                gold_at_15_games: gold_games.max(0) as u64,
+            },
+            Err(_) => BracketStats::default(),
+        }
+    }
+
+    /// Análisis postpartida cacheado de una partida tuya, si ya se
+    /// calculó. Se guarda el análisis derivado, nunca la timeline
+    /// cruda (que trae PUUIDs de otros jugadores).
+    pub fn postgame_analysis(&self, match_id: &str) -> Option<PostGameAnalysis> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let json: String = conn
+            .query_row(
+                "SELECT analysis_json FROM postgame_analyses WHERE match_id = ?1",
+                params![match_id],
+                |row| row.get(0),
+            )
+            .ok()?;
+        serde_json::from_str(&json).ok()
+    }
+
+    pub fn record_postgame_analysis(&self, analysis: &PostGameAnalysis) {
+        let Ok(json) = serde_json::to_string(analysis) else {
+            return;
+        };
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = conn.execute(
+            "INSERT INTO postgame_analyses (match_id, analysis_json, fetched_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(match_id) DO UPDATE SET
+              analysis_json = excluded.analysis_json,
+              fetched_at = excluded.fetched_at",
+            params![analysis.match_id, json, now_unix() as i64],
         );
     }
 
@@ -1364,6 +1503,68 @@ mod tests {
             store.average_sample_gain(19, Role::Jungle, RankedMode::SoloDuo, "16.24"),
             Some(30.0)
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn bracket_stats_and_postgame_cache_round_trip() {
+        let (store, dir) = temp_store();
+        // Timeline con frame al 15: oro de Warwick (participante 1).
+        let timeline = parse_match_timeline(&json!({
+            "info": {
+                "participants": [{"participantId": 1, "puuid": "p1"}],
+                "frames": [{
+                    "timestamp": 15 * 60_000,
+                    "participantFrames": {
+                        "1": {"participantId": 1, "totalGold": 6800,
+                              "minionsKilled": 30, "jungleMinionsKilled": 90,
+                              "xp": 6500, "level": 9}
+                    },
+                    "events": []
+                }]
+            }
+        }));
+        for i in 0..2 {
+            let detail = warwick_match(&format!("EUW1_bracket{i}"), true, 6631, 64);
+            store.record_match(&detail, Some(&timeline)).unwrap();
+        }
+        // Sin timeline: cuenta para CS/daño/KDA pero no para oro al 15.
+        let detail = warwick_match("EUW1_bracket_sin_timeline", false, 6631, 64);
+        store.record_match(&detail, None).unwrap();
+
+        let bracket = store.bracket_stats(19, Role::Jungle, RankedMode::SoloDuo, "16.24");
+        assert_eq!(bracket.games, 3);
+        // Warwick del fixture: 200 CS y 21.000 de daño en 30 min.
+        assert!((bracket.cs_per_min - 200.0 / 30.0).abs() < 0.01);
+        assert!((bracket.damage_per_min - 700.0).abs() < 0.01);
+        assert!((bracket.kda - 19.0 / 3.0).abs() < 0.01);
+        assert_eq!(bracket.gold_at_15, Some(6800.0));
+        assert_eq!(bracket.gold_at_15_games, 2);
+        // Otro parche: sin muestra.
+        assert_eq!(
+            store
+                .bracket_stats(19, Role::Jungle, RankedMode::SoloDuo, "16.23")
+                .games,
+            0
+        );
+
+        // Caché del análisis postpartida: ida y vuelta sin PUUIDs.
+        assert!(store.postgame_analysis("EUW1_bracket0").is_none());
+        let analysis = PostGameAnalysis {
+            match_id: "EUW1_bracket0".into(),
+            champion_name: "Warwick".into(),
+            gold_diff_series: vec![(0, 0), (15, -380), (30, 2_700)],
+            reading: vec!["Al 15 ibas +420 de oro.".into()],
+            ..Default::default()
+        };
+        store.record_postgame_analysis(&analysis);
+        assert_eq!(store.postgame_analysis("EUW1_bracket0"), Some(analysis));
+
+        // El parche de tus partidas se guarda y se recupera.
+        let personal = PersonalMatch::from_detail(&detail, "p1").unwrap();
+        assert_eq!(personal.patch.as_deref(), Some("16.24"));
+        store.record_personal_match(&personal);
+        assert_eq!(store.personal_matches(1)[0].patch.as_deref(), Some("16.24"));
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -18,6 +18,7 @@ pub mod lockfile;
 pub mod meta;
 pub mod model;
 pub mod opgg;
+pub mod postgame;
 pub mod preset;
 pub mod provider;
 pub mod ratelimit;

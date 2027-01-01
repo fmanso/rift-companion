@@ -21,6 +21,9 @@ use rift_core::model::{
     patch_of_version, ranked_gate, ChampSelectState, ChampionRef, DraftPhase, QueueInfo,
     RankedGate, RankedMode, Recommendation, Role,
 };
+use rift_core::postgame::{
+    bracket_comparison_lines, format_gold, PostGameAnalysis, MIN_BRACKET_SAMPLE,
+};
 use rift_core::preset::load_presets;
 use rift_core::provider::{CompositeProvider, RecommendationBundle, RecommendationProvider};
 use rift_core::riot::{
@@ -114,6 +117,12 @@ struct AppState {
     /// Resúmenes de tus partidas ranked, cacheados en SQLite.
     personal_matches: Vec<PersonalMatch>,
     personal_loading: bool,
+    /// Análisis postpartida (v0.12): partida elegida entre las últimas
+    /// 5, análisis calculado/cacheado y estado de carga.
+    postgame_selected_match_id: Option<String>,
+    postgame_analysis: Option<PostGameAnalysis>,
+    postgame_loading_for: Option<String>,
+    postgame_error: String,
     /// Modo de la gráfica de LP y del panel de pool.
     session_mode: RankedMode,
     /// Último intento de instantánea (cadencia periódica de 15 min).
@@ -1415,6 +1424,395 @@ fn paint_session(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
         ui.set_pool_panel_lines(ModelRc::new(VecModel::from(pool_lines)));
         ui.set_guardrail_alert(SharedString::from(guardrail_alert.as_str()));
     });
+    paint_postgame_analysis(ctx, weak);
+}
+
+/// Etiqueta corta de una partida para el selector postpartida.
+fn postgame_match_label(game: &PersonalMatch) -> String {
+    format!(
+        "{} · {} · {} {}",
+        game.champion_name,
+        if game.win { "V" } else { "D" },
+        format_local_date(game.ended_at_unix),
+        format_local_time(game.ended_at_unix),
+    )
+}
+
+/// Pinta la tarjeta de análisis postpartida (v0.12) desde el estado:
+/// selector de las últimas 5, gráfica de oro, lectura y detalle.
+fn paint_postgame_analysis(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
+    let (
+        labels,
+        selected_index,
+        title,
+        note,
+        reading,
+        lane_lines,
+        objective_lines,
+        bracket_lines,
+        bracket_note,
+        graph_commands,
+        zero_commands,
+        marks_commands,
+        max_label,
+        min_label,
+        final_label,
+    ) = {
+        let guard = ctx.state.lock().unwrap();
+        let recent: Vec<&PersonalMatch> = guard.personal_matches.iter().take(5).collect();
+        let labels: Vec<SharedString> = recent
+            .iter()
+            .map(|game| SharedString::from(postgame_match_label(game).as_str()))
+            .collect();
+        let selected_index = guard
+            .postgame_selected_match_id
+            .as_ref()
+            .and_then(|id| recent.iter().position(|game| &game.match_id == id))
+            .unwrap_or(0) as i32;
+        let selected = recent.get(selected_index as usize).copied();
+        let analysis = guard.postgame_analysis.as_ref().filter(|analysis| {
+            selected
+                .map(|game| game.match_id == analysis.match_id)
+                .unwrap_or(false)
+        });
+
+        let title = match (selected, analysis) {
+            (Some(game), _) => format!(
+                "{} {} · {} · {} · {} min",
+                game.champion_name,
+                game.role.label_es(),
+                if game.win { "Victoria" } else { "Derrota" },
+                game.mode.label_es(),
+                (game.duration_secs / 60).max(0),
+            ),
+            _ => String::new(),
+        };
+        let note = if recent.is_empty() {
+            if guard.has_api_key {
+                "Sin partidas ranked recientes todavía.".to_string()
+            } else {
+                "Configura tu clave de Riot en Ajustes para analizar tus partidas.".to_string()
+            }
+        } else if analysis.is_some() {
+            String::new()
+        } else if guard.postgame_loading_for.is_some() {
+            "Descargando la timeline de la partida…".to_string()
+        } else if !guard.postgame_error.is_empty() {
+            guard.postgame_error.clone()
+        } else if !guard.has_api_key {
+            "Sin clave de Riot no se puede descargar la timeline.".to_string()
+        } else {
+            "Timeline no disponible para esta partida.".to_string()
+        };
+
+        if let Some(analysis) = analysis {
+            let reading: Vec<SharedString> = analysis
+                .reading
+                .iter()
+                .map(|line| SharedString::from(line.as_str()))
+                .collect();
+            let mut lane_lines: Vec<SharedString> = analysis
+                .lane_snapshots
+                .iter()
+                .map(|snapshot| {
+                    SharedString::from(
+                        format!(
+                            "Min {} · oro {} · CS {} · XP {}",
+                            snapshot.minute,
+                            format_gold(snapshot.gold_diff),
+                            format_gold(snapshot.cs_diff),
+                            format_gold(snapshot.xp_diff),
+                        )
+                        .as_str(),
+                    )
+                })
+                .collect();
+            let minutes = |list: &[i64]| {
+                if list.is_empty() {
+                    "—".to_string()
+                } else {
+                    list.iter()
+                        .map(|minute| format!("{minute}'"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                }
+            };
+            lane_lines.push(SharedString::from(
+                format!(
+                    "Asesinatos: {} · Muertes: {}",
+                    minutes(&analysis.kill_minutes),
+                    minutes(&analysis.death_minutes),
+                )
+                .as_str(),
+            ));
+            let objective_lines: Vec<SharedString> = analysis
+                .objectives
+                .iter()
+                .map(|objective| {
+                    SharedString::from(
+                        format!(
+                            "{}' {} · {}",
+                            objective.minute,
+                            objective.label,
+                            if objective.mine { "tu equipo" } else { "rival" },
+                        )
+                        .as_str(),
+                    )
+                })
+                .collect();
+
+            // Comparación con tu bracket local del mismo parche.
+            let patch = analysis.patch.clone().or_else(|| {
+                guard
+                    .dd
+                    .as_ref()
+                    .and_then(|dd| patch_of_version(&dd.version))
+            });
+            let (bracket_lines, bracket_note) = match (&guard.store, &patch) {
+                (Some(store), Some(patch)) => {
+                    let bracket = store.bracket_stats(
+                        analysis.champion_id,
+                        analysis.role,
+                        analysis.mode,
+                        patch,
+                    );
+                    match bracket_comparison_lines(analysis, &bracket) {
+                        Some(lines) => (
+                            lines
+                                .iter()
+                                .map(|line| SharedString::from(line.as_str()))
+                                .collect::<Vec<_>>(),
+                            format!(
+                                "Bracket local: {} {} en el parche {patch} (n={}).",
+                                analysis.champion_name,
+                                analysis.role.label_es(),
+                                bracket.games,
+                            ),
+                        ),
+                        None => (
+                            Vec::new(),
+                            format!(
+                                "Bracket local: n={} de {} {} en el parche {patch}; \
+                                 hacen falta {MIN_BRACKET_SAMPLE} para comparar. \
+                                 El colector lo irá llenando.",
+                                bracket.games,
+                                analysis.champion_name,
+                                analysis.role.label_es(),
+                            ),
+                        ),
+                    }
+                }
+                _ => (
+                    Vec::new(),
+                    "Bracket local: sin parche de referencia para comparar.".to_string(),
+                ),
+            };
+
+            // Gráfica de diferencia de oro (viewbox 220×40 como la de LP).
+            let max_minute = analysis
+                .gold_diff_series
+                .last()
+                .map(|p| p.0)
+                .unwrap_or(1)
+                .max(1) as f64;
+            let max_abs = analysis
+                .gold_diff_max
+                .abs()
+                .max(analysis.gold_diff_min.abs())
+                .max(1_000) as f64;
+            let x_of = |minute: i64| 4.0 + minute as f64 / max_minute * 212.0;
+            let y_of = |diff: i64| 20.0 - diff as f64 / max_abs * 16.0;
+            let graph_commands = analysis
+                .gold_diff_series
+                .iter()
+                .enumerate()
+                .map(|(index, (minute, diff))| {
+                    format!(
+                        "{} {:.1} {:.1}",
+                        if index == 0 { "M" } else { "L" },
+                        x_of(*minute),
+                        y_of(*diff)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            let zero_commands = format!("M 4 {:.1} L 216 {:.1}", y_of(0), y_of(0));
+            // Marcas de objetivos: tick abajo si es tuyo, arriba si es rival.
+            let marks_commands = analysis
+                .objectives
+                .iter()
+                .map(|objective| {
+                    let x = x_of(objective.minute);
+                    if objective.mine {
+                        format!("M {x:.1} 34 L {x:.1} 38")
+                    } else {
+                        format!("M {x:.1} 2 L {x:.1} 6")
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+
+            (
+                labels,
+                selected_index,
+                title,
+                note,
+                reading,
+                lane_lines,
+                objective_lines,
+                bracket_lines,
+                bracket_note,
+                graph_commands,
+                zero_commands,
+                marks_commands,
+                format!("Máx {}", format_gold(analysis.gold_diff_max)),
+                format!("Mín {}", format_gold(analysis.gold_diff_min)),
+                format!("Final {}", format_gold(analysis.gold_diff_final)),
+            )
+        } else {
+            (
+                labels,
+                selected_index,
+                title,
+                note,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+            )
+        }
+    };
+    let _ = weak.upgrade_in_event_loop(move |ui| {
+        ui.set_postgame_match_labels(ModelRc::new(VecModel::from(labels)));
+        ui.set_postgame_selected_index(selected_index);
+        ui.set_postgame_analysis_title(SharedString::from(title.as_str()));
+        ui.set_postgame_analysis_note(SharedString::from(note.as_str()));
+        ui.set_postgame_reading_lines(ModelRc::new(VecModel::from(reading)));
+        ui.set_postgame_lane_lines(ModelRc::new(VecModel::from(lane_lines)));
+        ui.set_postgame_objective_lines(ModelRc::new(VecModel::from(objective_lines)));
+        ui.set_postgame_bracket_lines(ModelRc::new(VecModel::from(bracket_lines)));
+        ui.set_postgame_bracket_note(SharedString::from(bracket_note.as_str()));
+        ui.set_gold_graph_commands(SharedString::from(graph_commands.as_str()));
+        ui.set_gold_zero_commands(SharedString::from(zero_commands.as_str()));
+        ui.set_gold_marks_commands(SharedString::from(marks_commands.as_str()));
+        ui.set_gold_max_label(SharedString::from(max_label.as_str()));
+        ui.set_gold_min_label(SharedString::from(min_label.as_str()));
+        ui.set_gold_final_label(SharedString::from(final_label.as_str()));
+    });
+}
+
+/// Asegura el análisis de la partida elegida (o la última): primero la
+/// caché local; si no está y hay clave y perfil, descarga detalle y
+/// timeline una vez y guarda el análisis derivado.
+fn ensure_postgame_analysis(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
+    let (match_id, riot, puuid, store) = {
+        let mut guard = ctx.state.lock().unwrap();
+        let Some(game) = guard
+            .personal_matches
+            .iter()
+            .find(|game| {
+                guard
+                    .postgame_selected_match_id
+                    .as_ref()
+                    .map(|id| id == &game.match_id)
+                    .unwrap_or(false)
+            })
+            .or_else(|| guard.personal_matches.first())
+            .cloned()
+        else {
+            drop(guard);
+            paint_postgame_analysis(ctx, weak);
+            return;
+        };
+        if guard.postgame_selected_match_id.is_none() {
+            guard.postgame_selected_match_id = Some(game.match_id.clone());
+        }
+        if guard
+            .postgame_analysis
+            .as_ref()
+            .map(|analysis| analysis.match_id == game.match_id)
+            .unwrap_or(false)
+            || guard.postgame_loading_for.as_deref() == Some(game.match_id.as_str())
+        {
+            drop(guard);
+            paint_postgame_analysis(ctx, weak);
+            return;
+        }
+        // Caché local primero: funciona también sin clave.
+        if let Some(cached) = guard
+            .store
+            .as_ref()
+            .and_then(|store| store.postgame_analysis(&game.match_id))
+        {
+            guard.postgame_analysis = Some(cached);
+            guard.postgame_error.clear();
+            drop(guard);
+            paint_postgame_analysis(ctx, weak);
+            return;
+        }
+        let (Some(riot), Some(profile)) = (guard.riot.clone(), guard.profile.clone()) else {
+            drop(guard);
+            paint_postgame_analysis(ctx, weak);
+            return;
+        };
+        guard.postgame_loading_for = Some(game.match_id.clone());
+        guard.postgame_error.clear();
+        (
+            game.match_id.clone(),
+            riot,
+            profile.account.puuid.clone(),
+            guard.store.clone(),
+        )
+    };
+    paint_postgame_analysis(ctx, weak);
+    let ctx = ctx.clone();
+    let weak = weak.clone();
+    ctx.handle.clone().spawn(async move {
+        let result = async {
+            let detail = riot.match_detail(&match_id).await?;
+            let timeline = riot.match_timeline(&match_id).await?;
+            Ok::<_, rift_core::riot::RiotError>((detail, timeline))
+        }
+        .await;
+        {
+            let mut guard = ctx.state.lock().unwrap();
+            guard.postgame_loading_for = None;
+            match result {
+                Ok((detail, timeline)) => {
+                    match rift_core::postgame::analyze_postgame(&detail, &timeline, &puuid) {
+                        Some(analysis) => {
+                            if let Some(store) = &store {
+                                store.record_postgame_analysis(&analysis);
+                            }
+                            ctx.log.log(&format!(
+                                "análisis postpartida calculado y cacheado: {match_id}"
+                            ));
+                            guard.postgame_analysis = Some(analysis);
+                            guard.postgame_error.clear();
+                        }
+                        None => {
+                            guard.postgame_error =
+                                "La timeline de esta partida no trae datos utilizables."
+                                    .to_string();
+                        }
+                    }
+                }
+                Err(e) => {
+                    ctx.log
+                        .log(&format!("análisis postpartida no cargado: {e}"));
+                    guard.postgame_error = format!("No se pudo descargar la timeline: {e}");
+                }
+            }
+        }
+        paint_postgame_analysis(&ctx, &weak);
+    });
 }
 
 /// Descarga tus últimas 50 partidas de cada modo ranked que no estén ya
@@ -1484,6 +1882,7 @@ fn ensure_personal_data(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
         ctx.state.lock().unwrap().personal_loading = false;
         paint_session(&ctx, &weak);
         paint_personal(&ctx, &weak);
+        ensure_postgame_analysis(&ctx, &weak);
     });
 }
 
@@ -3050,6 +3449,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     reload_local_session_data(&ctx);
     update_guardrail(&ctx);
     paint_session(&ctx, &ui.as_weak());
+    ensure_postgame_analysis(&ctx, &ui.as_weak());
     maybe_check_for_update(&ctx, &ui.as_weak());
 
     // Inicialización: Data Dragon, proveedor y lista de campeones.
@@ -3617,6 +4017,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 guard.session_mode = collector_mode_from_label(label.as_str());
             }
             paint_session(&ctx, &weak);
+        });
+    }
+    {
+        let ctx = ctx.clone();
+        let weak = ui.as_weak();
+        ui.on_postgame_match_selected(move |index| {
+            {
+                let mut guard = ctx.state.lock().unwrap();
+                if let Some(game) = guard.personal_matches.get(index.max(0) as usize) {
+                    let match_id = game.match_id.clone();
+                    if guard.postgame_selected_match_id.as_deref() != Some(match_id.as_str()) {
+                        guard.postgame_selected_match_id = Some(match_id);
+                        guard.postgame_error.clear();
+                    }
+                }
+            }
+            ensure_postgame_analysis(&ctx, &weak);
         });
     }
     {
