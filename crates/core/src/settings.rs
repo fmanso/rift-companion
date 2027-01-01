@@ -43,6 +43,11 @@ pub struct AppSettings {
     /// ranked. Desactivado por defecto; lo activa el usuario.
     #[serde(default)]
     pub auto_apply: bool,
+    /// Recolectar automáticamente en segundo plano mientras la app está
+    /// abierta (v0.10). Desactivado por defecto; lo activa el usuario.
+    /// Nunca arranca sin clave, sin pool ni durante selección/partida.
+    #[serde(default)]
+    pub auto_collect: bool,
     /// Guardarraíl: avisar tras X derrotas seguidas. 0 = apagado.
     #[serde(default)]
     pub guardrail_loss_streak: u32,
@@ -79,6 +84,7 @@ impl Default for AppSettings {
             collector_division: default_division(),
             collector_queue_id: default_queue(),
             auto_apply: false,
+            auto_collect: false,
             guardrail_loss_streak: 0,
             guardrail_games_today: 0,
             fandom_username: String::new(),
@@ -241,5 +247,7 @@ mod tests {
         assert_eq!(settings.platform_id, "euw1");
         assert_eq!(settings.collector_queue_id, 420);
         assert!(settings.pool.is_empty());
+        assert!(!settings.auto_collect);
+        assert!(!settings.auto_apply);
     }
 }

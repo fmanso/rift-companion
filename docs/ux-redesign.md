@@ -146,6 +146,7 @@ La build es una secuencia de compra, no una lista de objetos finales:
 | Sesión, gráfica LP, panel de pool, postpartida | Progreso |
 | Ajustes Riot (clave, plataforma, Riot ID) | Ajustes |
 | Colector y pool editable | Ajustes |
+| Colector automático y cobertura (v0.10) | Ajustes → Colector local: casilla + estado discreto (última/próxima tanda) y panel de cobertura con barras n=50/n=500, parche anterior y estimación solo con ritmo observado |
 | Guardarraíl | Ajustes (configurar) + banda de aviso en Partida/Progreso |
 | Enlace OP.GG | Cabecera de Partida |
 | Acerca de / atribuciones | Ajustes + diálogo |

@@ -330,8 +330,41 @@ pub fn skill_priority(sequence: &[String]) -> Vec<String> {
     skills.iter().map(|s| s.to_string()).collect()
 }
 
+/// Clave ordenable de un parche "16.24" para comparar parches sin
+/// depender del orden lexicográfico ("16.9" < "16.24").
+fn patch_key(patch: &str) -> (u64, u64) {
+    let mut parts = patch.split('.');
+    let major = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+    let minor = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+    (major, minor)
+}
+
 fn db_error(e: rusqlite::Error) -> CoreError {
     CoreError::msg(format!("almacén local del colector: {e}"))
+}
+
+/// Una tanda del colector ya terminada, para cadencia automática,
+/// estado discreto y estimación de tandas restantes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CollectorRunRecord {
+    pub automatic: bool,
+    pub mode: RankedMode,
+    pub patch: String,
+    pub started_at_unix: i64,
+    pub finished_at_unix: i64,
+    pub new_matches: u64,
+    pub skipped_matches: u64,
+    pub errors: u64,
+    pub stopped: bool,
+}
+
+/// Muestra de un campeón de la pool antes y después de una tanda.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CollectorRunPoolSample {
+    pub champion_id: i64,
+    pub role: Role,
+    pub sample_before: u64,
+    pub sample_after: u64,
 }
 
 impl Store {
@@ -407,6 +440,28 @@ impl Store {
                 kind TEXT NOT NULL,
                 threshold INTEGER NOT NULL,
                 PRIMARY KEY (day_start, kind, threshold)
+            );
+            CREATE TABLE IF NOT EXISTS collector_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                automatic INTEGER NOT NULL,
+                queue_id INTEGER NOT NULL,
+                patch TEXT NOT NULL,
+                started_at INTEGER NOT NULL,
+                finished_at INTEGER NOT NULL,
+                new_matches INTEGER NOT NULL,
+                skipped_matches INTEGER NOT NULL,
+                errors INTEGER NOT NULL,
+                stopped INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_collector_runs_finished
+                ON collector_runs (finished_at);
+            CREATE TABLE IF NOT EXISTS collector_run_pool (
+                run_id INTEGER NOT NULL,
+                champion_id INTEGER NOT NULL,
+                role TEXT NOT NULL,
+                sample_before INTEGER NOT NULL,
+                sample_after INTEGER NOT NULL,
+                PRIMARY KEY (run_id, champion_id, role)
             );",
         )
         .map_err(db_error)?;
@@ -549,6 +604,194 @@ impl Store {
         )
         .map(|v| v as u64)
         .unwrap_or(0)
+    }
+
+    /// Partidas procesadas de un modo y parche concretos.
+    pub fn processed_matches_for(&self, mode: RankedMode, patch: &str) -> u64 {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.query_row(
+            "SELECT COUNT(*) FROM matches
+             WHERE processed = 1 AND queue_id = ?1 AND patch = ?2",
+            params![mode.queue_id(), patch],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|v| v as u64)
+        .unwrap_or(0)
+    }
+
+    /// Muestra del parche anterior más reciente con observaciones de
+    /// este campeón+rol+modo. Sirve para enseñar qué había antes del
+    /// cambio de parche sin sumarlo a la muestra útil actual.
+    pub fn previous_patch_sample(
+        &self,
+        champion_id: i64,
+        role: Role,
+        mode: RankedMode,
+        current_patch: &str,
+    ) -> Option<(String, u64)> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn
+            .prepare(
+                "SELECT patch, COUNT(*) FROM observations
+                 WHERE champion_id = ?1 AND role = ?2 AND queue_id = ?3
+                   AND patch != ?4
+                 GROUP BY patch",
+            )
+            .ok()?;
+        let rows = stmt.query_map(
+            params![champion_id, role.slug(), mode.queue_id(), current_patch],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+        );
+        let mut best: Option<(String, u64)> = None;
+        if let Ok(rows) = rows {
+            for row in rows.flatten() {
+                let candidate = (row.0, row.1.max(0) as u64);
+                let replace = match &best {
+                    None => true,
+                    Some((patch, _)) => patch_key(&candidate.0) > patch_key(patch),
+                };
+                if replace {
+                    best = Some(candidate);
+                }
+            }
+        }
+        best.filter(|(_, sample)| *sample > 0)
+    }
+
+    /// Registra una tanda terminada con la muestra de la pool antes y
+    /// después. Es la base de la cadencia automática entre reinicios
+    /// y de la estimación honesta de tandas restantes.
+    pub fn record_collector_run(
+        &self,
+        run: &CollectorRunRecord,
+        pool_samples: &[CollectorRunPoolSample],
+    ) {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(tx) = conn.transaction() else {
+            return;
+        };
+        let inserted = tx.execute(
+            "INSERT INTO collector_runs
+             (automatic, queue_id, patch, started_at, finished_at,
+              new_matches, skipped_matches, errors, stopped)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                run.automatic as i64,
+                run.mode.queue_id(),
+                run.patch,
+                run.started_at_unix,
+                run.finished_at_unix,
+                run.new_matches as i64,
+                run.skipped_matches as i64,
+                run.errors as i64,
+                run.stopped as i64,
+            ],
+        );
+        if inserted.is_err() {
+            return;
+        }
+        let run_id = tx.last_insert_rowid();
+        for sample in pool_samples {
+            let _ = tx.execute(
+                "INSERT OR REPLACE INTO collector_run_pool
+                 (run_id, champion_id, role, sample_before, sample_after)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    run_id,
+                    sample.champion_id,
+                    sample.role.slug(),
+                    sample.sample_before as i64,
+                    sample.sample_after as i64,
+                ],
+            );
+        }
+        let _ = tx.commit();
+    }
+
+    /// Última partida procesada vista, para bases anteriores a v0.10
+    /// sin historial de tandas registrado.
+    pub fn latest_processed_match_seen_at(&self) -> Option<i64> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.query_row(
+            "SELECT MAX(seen_at) FROM matches WHERE processed = 1",
+            [],
+            |row| row.get::<_, Option<i64>>(0),
+        )
+        .ok()
+        .flatten()
+    }
+
+    pub fn latest_collector_run(&self) -> Option<CollectorRunRecord> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.query_row(
+            "SELECT automatic, queue_id, patch, started_at, finished_at,
+                    new_matches, skipped_matches, errors, stopped
+             FROM collector_runs
+             ORDER BY finished_at DESC, id DESC
+             LIMIT 1",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, i64>(6)?,
+                    row.get::<_, i64>(7)?,
+                    row.get::<_, i64>(8)?,
+                ))
+            },
+        )
+        .ok()
+        .map(
+            |(automatic, queue_id, patch, started, finished, new, skipped, errors, stopped)| {
+                CollectorRunRecord {
+                    automatic: automatic != 0,
+                    mode: RankedMode::from_queue_id(queue_id).unwrap_or(RankedMode::SoloDuo),
+                    patch,
+                    started_at_unix: started,
+                    finished_at_unix: finished,
+                    new_matches: new.max(0) as u64,
+                    skipped_matches: skipped.max(0) as u64,
+                    errors: errors.max(0) as u64,
+                    stopped: stopped != 0,
+                }
+            },
+        )
+    }
+
+    /// Ganancia media de muestra por tanda para un campeón+rol en el
+    /// modo y parche actuales. Solo cuentan tandas con ganancia
+    /// positiva: una tanda detenida a los diez segundos no debe
+    /// hundir la estimación, y sin tandas útiles no hay estimación.
+    pub fn average_sample_gain(
+        &self,
+        champion_id: i64,
+        role: Role,
+        mode: RankedMode,
+        patch: &str,
+    ) -> Option<f64> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let (total_gain, runs) = conn
+            .query_row(
+                "SELECT COALESCE(SUM(p.sample_after - p.sample_before), 0),
+                        COUNT(*)
+                 FROM collector_run_pool p
+                 JOIN collector_runs r ON r.id = p.run_id
+                 WHERE p.champion_id = ?1 AND p.role = ?2
+                   AND r.queue_id = ?3 AND r.patch = ?4
+                   AND p.sample_after > p.sample_before",
+                params![champion_id, role.slug(), mode.queue_id(), patch],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .ok()?;
+        if runs <= 0 || total_gain <= 0 {
+            None
+        } else {
+            Some(total_gain as f64 / runs as f64)
+        }
     }
 
     /// Guarda una instantánea de liga. Si la última guardada de ese modo
@@ -1064,6 +1307,63 @@ mod tests {
         assert!(store.guardrail_alert_shown(5000, "loss_streak", 3));
         assert!(!store.guardrail_alert_shown(5000, "loss_streak", 4));
         assert!(!store.guardrail_alert_shown(6000, "loss_streak", 3));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn collector_runs_previous_patch_and_average_gain() {
+        let (store, dir) = temp_store();
+        // Dos partidas del parche anterior y una del actual.
+        for (id, version) in [
+            ("EUW1_old1", "16.23.1.1"),
+            ("EUW1_old2", "16.23.1.1"),
+            ("EUW1_new1", "16.24.1.1"),
+        ] {
+            let mut detail = warwick_match(id, true, 6631, 64);
+            detail.patch = crate::model::patch_of_version(version);
+            store.record_match(&detail, None).unwrap();
+        }
+        assert_eq!(
+            store.previous_patch_sample(19, Role::Jungle, RankedMode::SoloDuo, "16.24"),
+            Some(("16.23".to_string(), 2))
+        );
+        assert_eq!(store.processed_matches_for(RankedMode::SoloDuo, "16.24"), 1);
+        assert_eq!(store.processed_matches_for(RankedMode::Flex, "16.24"), 0);
+        assert!(store.latest_collector_run().is_none());
+        assert!(store
+            .average_sample_gain(19, Role::Jungle, RankedMode::SoloDuo, "16.24")
+            .is_none());
+
+        let run = |finished: i64, new_matches: u64| CollectorRunRecord {
+            automatic: true,
+            mode: RankedMode::SoloDuo,
+            patch: "16.24".into(),
+            started_at_unix: finished - 600,
+            finished_at_unix: finished,
+            new_matches,
+            skipped_matches: 3,
+            errors: 0,
+            stopped: false,
+        };
+        let sample = |before: u64, after: u64| CollectorRunPoolSample {
+            champion_id: 19,
+            role: Role::Jungle,
+            sample_before: before,
+            sample_after: after,
+        };
+        store.record_collector_run(&run(10_000, 40), &[sample(1, 21)]);
+        // Tanda sin ganancia: no hunde la media.
+        store.record_collector_run(&run(20_000, 0), &[sample(21, 21)]);
+        store.record_collector_run(&run(30_000, 60), &[sample(21, 61)]);
+        let latest = store.latest_collector_run().unwrap();
+        assert!(latest.automatic);
+        assert_eq!(latest.finished_at_unix, 30_000);
+        assert_eq!(latest.new_matches, 60);
+        // (20 + 40) / 2 tandas con ganancia.
+        assert_eq!(
+            store.average_sample_gain(19, Role::Jungle, RankedMode::SoloDuo, "16.24"),
+            Some(30.0)
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -1,7 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use rift_core::cache::RecommendationCache;
-use rift_core::collector::{Collector, CollectorConfig, CollectorProgress};
+use rift_core::collector::{neighboring_brackets, Collector, CollectorConfig, CollectorProgress};
+use rift_core::coverage::{
+    auto_collect_decision, coverage_report, pool_needs_neighbor_seeds, AutoCollectDecision,
+    AutoCollectInputs, AUTO_COLLECT_INTERVAL_SECS, AUTO_COLLECT_RETRY_SECS,
+};
 use rift_core::datadragon::{cache_icon, DataDragon};
 use rift_core::diag::DiagLog;
 use rift_core::draft::{
@@ -32,7 +36,7 @@ use rift_core::session::{
     NetLpReference, PersonalMatch,
 };
 use rift_core::settings::{parse_pool_text, pool_to_text, AppSettings};
-use rift_core::store::Store;
+use rift_core::store::{CollectorRunPoolSample, CollectorRunRecord, Store};
 use rift_core::variants::{
     apply_key, auto_apply_variant, build_variants, ApplyKey, VariantId, VariantSet,
 };
@@ -66,6 +70,15 @@ impl Profile {
             .iter()
             .find(|mastery| mastery.champion_id == champion_id)
     }
+}
+
+/// Por qué se pidió detener la tanda en curso del colector.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CollectorStopReason {
+    Manual,
+    Disabled,
+    BusyPhase,
+    MissingRequirements,
 }
 
 #[derive(Default)]
@@ -110,6 +123,16 @@ struct AppState {
     store: Option<Arc<Store>>,
     collector_stop: Arc<AtomicBool>,
     collector_progress: Arc<Mutex<CollectorProgress>>,
+    /// La tanda en curso la lanzó el programador automático.
+    collector_automatic: bool,
+    collector_stop_reason: Option<CollectorStopReason>,
+    /// La última tanda automática se pausó por selección/partida.
+    collector_paused_for_phase: bool,
+    /// Próximo intento automático programado (reintento tras pausa).
+    next_auto_collect_at_unix: Option<i64>,
+    /// Último texto de estado automático pintado, para no repintar
+    /// cada segundo desde el polling.
+    auto_collect_status_text: String,
     manual_mode: bool,
     manual_champion: Option<ChampionRef>,
     manual_role: Role,
@@ -1968,9 +1991,319 @@ fn open_opgg_url(url: &str) {
     }
 }
 
-/// Estado inicial del colector: muestra acumulada de la pool en el
+/// Fecha y hora local cortas para estados del colector.
+fn format_unix_short(unix: i64) -> String {
+    use chrono::TimeZone;
+    chrono::Local
+        .timestamp_opt(unix, 0)
+        .single()
+        .map(|dt| dt.format("%d/%m %H:%M").to_string())
+        .unwrap_or_else(|| "?".to_string())
+}
+
+fn format_unix_time(unix: i64) -> String {
+    use chrono::TimeZone;
+    chrono::Local
+        .timestamp_opt(unix, 0)
+        .single()
+        .map(|dt| dt.format("%H:%M").to_string())
+        .unwrap_or_else(|| "?".to_string())
+}
+
+/// Pinta el panel de cobertura de la pool (Ajustes → Colector local):
+/// muestra del parche, barras hacia n=50 y n=500, parche anterior y
+/// estimación de tandas con el ritmo observado.
+fn paint_coverage(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
+    let (note, items) = {
+        let guard = ctx.state.lock().unwrap();
+        let (Some(store), Some(dd)) = (&guard.store, &guard.dd) else {
+            return;
+        };
+        let Some(patch) = patch_of_version(&dd.version) else {
+            return;
+        };
+        let mode = RankedMode::from_queue_id(guard.settings.collector_queue_id)
+            .unwrap_or(RankedMode::SoloDuo);
+        let report = coverage_report(store, &guard.settings.pool, mode, &patch);
+        let last = match (report.last_collected_unix, report.last_run_new_matches) {
+            (Some(finished), Some(new_matches)) => format!(
+                " · última tanda {} (+{new_matches})",
+                format_unix_short(finished)
+            ),
+            _ => " · sin tandas registradas".to_string(),
+        };
+        let note = format!(
+            "Parche {} · {} · {} partidas del parche · {} en total{last}",
+            report.patch,
+            mode.label_es(),
+            report.patch_processed_matches,
+            report.total_processed_matches
+        );
+        let items: Vec<CoverageItem> = report
+            .entries
+            .iter()
+            .map(|entry| {
+                let mut parts = vec![format!("n={}/500", entry.sample)];
+                if entry.winrate_reached() {
+                    parts.push("Mayor winrate ✓".to_string());
+                } else {
+                    parts.push(format!("Mayor winrate {}/50", entry.sample));
+                }
+                if let Some((previous_patch, previous_sample)) = &entry.previous_patch {
+                    parts.push(format!(
+                        "parche {previous_patch}: n={previous_sample} (no suma)"
+                    ));
+                }
+                if !entry.local_reached() {
+                    match entry.estimated_batches_to_local {
+                        Some(batches) => {
+                            parts.push(format!("~{batches} tandas para 500 al ritmo observado"))
+                        }
+                        None => parts.push("sin ritmo observado para estimar".to_string()),
+                    }
+                }
+                CoverageItem {
+                    title: SharedString::from(
+                        format!(
+                            "{} {}",
+                            entry.entry.champion_name,
+                            entry.entry.role.label_es()
+                        )
+                        .as_str(),
+                    ),
+                    detail: SharedString::from(parts.join(" · ").as_str()),
+                    local_progress: entry.local_progress() as f32,
+                    winrate_progress: entry.winrate_progress() as f32,
+                }
+            })
+            .collect();
+        (note, items)
+    };
+    let _ = weak.upgrade_in_event_loop(move |ui| {
+        ui.set_coverage_note(SharedString::from(note.as_str()));
+        ui.set_coverage_items(ModelRc::new(VecModel::from(items)));
+    });
+}
+
+/// Texto discreto del estado automático, calculado desde el estado y
+/// la última tanda registrada.
+fn auto_collect_status_text(state: &AppState) -> String {
+    if !state.settings.auto_collect {
+        return "Automático apagado.".to_string();
+    }
+    let running = state.collector_progress.lock().unwrap().running;
+    if running {
+        return if state.collector_automatic {
+            "Automático en marcha…".to_string()
+        } else {
+            "Colector manual en marcha; el automático espera.".to_string()
+        };
+    }
+    if !state.has_api_key {
+        return "Automático en espera: falta tu clave de Riot.".to_string();
+    }
+    if state.settings.pool.is_empty() {
+        return "Automático en espera: define tu pool.".to_string();
+    }
+    if state.dd.is_none() {
+        return "Automático en espera: cargando datos…".to_string();
+    }
+    if state.store.is_none() {
+        return "Automático en espera: almacén local no disponible.".to_string();
+    }
+    if state.profile.is_none() && state.profile_error.is_none() {
+        return "Automático en espera: cargando tu perfil…".to_string();
+    }
+    let now = rift_core::model::now_unix() as i64;
+    let last_run = state
+        .store
+        .as_ref()
+        .and_then(|store| store.latest_collector_run());
+    let decision = auto_collect_decision(AutoCollectInputs {
+        enabled: true,
+        has_api_key: true,
+        pool_empty: false,
+        running: false,
+        phase: &state.phase,
+        now_unix: now,
+        last_finished_unix: last_run
+            .as_ref()
+            .map(|run| run.finished_at_unix)
+            .or_else(|| {
+                state
+                    .store
+                    .as_ref()
+                    .and_then(|store| store.latest_processed_match_seen_at())
+            }),
+        next_attempt_unix: state.next_auto_collect_at_unix,
+    });
+    let last_text = match &last_run {
+        Some(run) => format!(
+            "Última tanda {} (+{}).",
+            format_unix_short(run.finished_at_unix),
+            run.new_matches
+        ),
+        None => match state
+            .store
+            .as_ref()
+            .and_then(|store| store.latest_processed_match_seen_at())
+        {
+            Some(seen_at) => format!("Última recolección {}.", format_unix_short(seen_at)),
+            None => "Sin tandas todavía.".to_string(),
+        },
+    };
+    match decision {
+        AutoCollectDecision::Start => format!("{last_text} Próxima tanda: ahora."),
+        AutoCollectDecision::Wait { next_at_unix, .. } => {
+            format!("{last_text} Próxima ~{}.", format_unix_time(next_at_unix))
+        }
+        AutoCollectDecision::BusyPhase => {
+            format!("{last_text} En pausa durante selección/partida.")
+        }
+        _ => last_text,
+    }
+}
+
+fn paint_auto_collect_status(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
+    let text = {
+        let mut guard = ctx.state.lock().unwrap();
+        let text = auto_collect_status_text(&guard);
+        if guard.auto_collect_status_text == text {
+            return;
+        }
+        guard.auto_collect_status_text = text.clone();
+        text
+    };
+    let _ = weak.upgrade_in_event_loop(move |ui| {
+        ui.set_auto_collect_status(SharedString::from(text.as_str()));
+    });
+}
+
+/// Detiene la tanda automática en curso por el motivo dado. La manual
+/// nunca se toca desde el programador.
+fn stop_auto_collector(ctx: &AppCtx, reason: CollectorStopReason) {
+    let mut guard = ctx.state.lock().unwrap();
+    if !guard.collector_automatic
+        || !guard.collector_progress.lock().unwrap().running
+        || guard.collector_stop_reason.is_some()
+    {
+        return;
+    }
+    guard.collector_stop_reason = Some(reason);
+    guard.collector_stop.store(true, Ordering::Relaxed);
+    drop(guard);
+    ctx.log.log(match reason {
+        CollectorStopReason::BusyPhase => {
+            "colector automático pausado: selección o partida en curso"
+        }
+        CollectorStopReason::Disabled => "colector automático detenido: ajuste desactivado",
+        CollectorStopReason::MissingRequirements => {
+            "colector automático detenido: falta clave o pool"
+        }
+        CollectorStopReason::Manual => "colector detenido por el usuario",
+    });
+}
+
+/// Programador del colector automático. Se llama desde el polling del
+/// cliente (1 s) y al cambiar ajustes; la decisión pura de cadencia
+/// vive en `rift_core::coverage`. Nunca arranca sin ajuste, sin clave,
+/// sin pool, durante selección/partida ni con otra tanda en marcha.
+fn maybe_auto_collect(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
+    let snapshot = {
+        let guard = ctx.state.lock().unwrap();
+        let running = guard.collector_progress.lock().unwrap().running;
+        (
+            guard.settings.auto_collect,
+            guard.has_api_key,
+            guard.settings.pool.is_empty(),
+            running,
+            guard.collector_automatic,
+            guard.phase.clone(),
+            guard.dd.is_some(),
+            guard.profile.is_some() || guard.profile_error.is_some(),
+            guard.profile_loading || guard.personal_loading,
+            guard.next_auto_collect_at_unix,
+            guard.store.as_ref().and_then(|store| {
+                store
+                    .latest_collector_run()
+                    .map(|run| run.finished_at_unix)
+                    .or_else(|| store.latest_processed_match_seen_at())
+            }),
+        )
+    };
+    let (
+        enabled,
+        has_key,
+        pool_empty,
+        running,
+        automatic_running,
+        phase,
+        has_dd,
+        profile_ready,
+        interactive_loading,
+        next_attempt,
+        last_finished,
+    ) = snapshot;
+
+    if running {
+        if automatic_running {
+            if !enabled {
+                stop_auto_collector(ctx, CollectorStopReason::Disabled);
+            } else if !has_key || pool_empty {
+                stop_auto_collector(ctx, CollectorStopReason::MissingRequirements);
+            } else if rift_core::coverage::phase_blocks_auto_collect(&phase) {
+                stop_auto_collector(ctx, CollectorStopReason::BusyPhase);
+            }
+        }
+        paint_auto_collect_status(ctx, weak);
+        return;
+    }
+
+    // Sin Data Dragon no se conoce el parche; sin perfil se esperaría
+    // a conocer tu bracket real en vez de muestrear el de respaldo.
+    // Las cargas interactivas (perfil, tus partidas) van primero.
+    if enabled && has_key && !pool_empty && (!has_dd || !profile_ready || interactive_loading) {
+        if has_key && !profile_ready {
+            ensure_profile(ctx, weak);
+        }
+        paint_auto_collect_status(ctx, weak);
+        return;
+    }
+
+    let now = rift_core::model::now_unix() as i64;
+    let decision = auto_collect_decision(AutoCollectInputs {
+        enabled,
+        has_api_key: has_key,
+        pool_empty,
+        running,
+        phase: &phase,
+        now_unix: now,
+        last_finished_unix: last_finished,
+        next_attempt_unix: next_attempt,
+    });
+    match decision {
+        AutoCollectDecision::Start => {
+            ctx.log.log("colector automático: toca tanda por cadencia");
+            if !start_collector(ctx, weak, true) {
+                ctx.state.lock().unwrap().next_auto_collect_at_unix =
+                    Some(now + AUTO_COLLECT_RETRY_SECS);
+                ctx.log
+                    .log("colector automático: no se pudo arrancar; reintento en 2 minutos");
+            }
+        }
+        AutoCollectDecision::Wait { next_at_unix, .. } => {
+            ctx.state.lock().unwrap().next_auto_collect_at_unix = Some(next_at_unix);
+        }
+        _ => {}
+    }
+    paint_auto_collect_status(ctx, weak);
+}
+
+/// Estado inicial del colector: cobertura acumulada de la pool en el
 /// parche actual, sin arrancar nada.
 fn paint_collector_status(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
+    paint_coverage(ctx, weak);
+    paint_auto_collect_status(ctx, weak);
     let text = {
         let guard = ctx.state.lock().unwrap();
         let (Some(store), Some(dd)) = (&guard.store, &guard.dd) else {
@@ -2586,6 +2919,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ui.set_fandom_username(SharedString::from(settings.fandom_username.as_str()));
     ui.set_has_fandom_password(has_fandom_password);
     ui.set_auto_apply(settings.auto_apply);
+    ui.set_auto_collect(settings.auto_collect);
     ui.set_guardrail_loss_input(SharedString::from(
         settings.guardrail_loss_streak.to_string().as_str(),
     ));
@@ -2683,6 +3017,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     // y el colector muestra la muestra ya acumulada.
                     ensure_profile(&ctx, &weak);
                     paint_collector_status(&ctx, &weak);
+                    maybe_auto_collect(&ctx, &weak);
                     ensure_meta(&ctx, &weak);
                     ensure_pro_pool(&ctx, &weak);
                 }
@@ -2925,6 +3260,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                 }
+                // Programador automático: arranca por cadencia fuera de
+                // selección/partida y pausa la tanda si entras en una.
+                maybe_auto_collect(&ctx, &weak);
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
         });
@@ -2959,11 +3297,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         ui.set_collector_status(SharedString::from(summary.as_str()));
                     });
                     if *previous && !progress.running {
-                        ctx.log.log(&format!(
-                            "colector terminado: {} partidas nuevas, {} descartadas, {} errores",
-                            progress.matches_processed, progress.matches_skipped, progress.errors
-                        ));
-                        fetch_recommendation(&ctx, weak.clone(), true);
+                        paint_coverage(&ctx, &weak);
+                        paint_auto_collect_status(&ctx, &weak);
+                        // Si la tanda se pausó por selección/partida no se
+                        // pide recomendación nueva: la actual ya está y
+                        // no hay que competir con la selección en curso.
+                        if !ctx.state.lock().unwrap().collector_paused_for_phase {
+                            fetch_recommendation(&ctx, weak.clone(), true);
+                        }
                     }
                 }
                 *previous = progress.running;
@@ -3148,6 +3489,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let ctx = ctx.clone();
         let weak = ui.as_weak();
+        ui.on_auto_collect_changed(move |enabled| {
+            {
+                let mut guard = ctx.state.lock().unwrap();
+                guard.settings.auto_collect = enabled;
+                if enabled {
+                    // Al activarlo, la cadencia se evalúa desde la última
+                    // tanda registrada: si fue hace >45 min, arranca ya.
+                    guard.next_auto_collect_at_unix = None;
+                }
+            }
+            ctx.save_settings();
+            ctx.log.log(&format!(
+                "recolectar automáticamente {}",
+                if enabled { "activado" } else { "desactivado" }
+            ));
+            if enabled {
+                maybe_auto_collect(&ctx, &weak);
+            } else {
+                stop_auto_collector(&ctx, CollectorStopReason::Disabled);
+                paint_auto_collect_status(&ctx, &weak);
+            }
+        });
+    }
+    {
+        let ctx = ctx.clone();
+        let weak = ui.as_weak();
         ui.on_session_mode_selected(move |label| {
             {
                 let mut guard = ctx.state.lock().unwrap();
@@ -3270,6 +3637,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     paint_personal(&ctx, &weak);
                     paint_bracket(&ctx, &weak);
                     paint_session(&ctx, &weak);
+                    maybe_auto_collect(&ctx, &weak);
                 }
                 Err(e) => {
                     ui.set_settings_status(SharedString::from(e.to_string().as_str()));
@@ -3503,6 +3871,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             ensure_meta(&ctx, &weak);
             ensure_pro_pool(&ctx, &weak);
+            maybe_auto_collect(&ctx, &weak);
             ctx.state.lock().unwrap().draft_signature = String::new();
             refresh_draft(&ctx, &weak);
         });
@@ -3584,23 +3953,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ctx.save_settings();
             paint_bracket(&ctx, &weak);
             paint_collector_status(&ctx, &weak);
+            maybe_auto_collect(&ctx, &weak);
         });
     }
     {
         let ctx = ctx.clone();
         let weak = ui.as_weak();
         ui.on_collector_start_clicked(move || {
-            start_collector(&ctx, &weak);
+            start_collector(&ctx, &weak, false);
         });
     }
     {
         let ctx = ctx.clone();
         ui.on_collector_stop_clicked(move || {
-            ctx.state
-                .lock()
-                .unwrap()
-                .collector_stop
-                .store(true, Ordering::Relaxed);
+            {
+                let mut guard = ctx.state.lock().unwrap();
+                if guard.collector_progress.lock().unwrap().running {
+                    guard.collector_stop_reason = Some(CollectorStopReason::Manual);
+                }
+                guard.collector_stop.store(true, Ordering::Relaxed);
+            }
             ctx.log.log("detención del colector pedida");
         });
     }
@@ -3707,53 +4079,62 @@ async fn test_riot_connection(
     )
 }
 
-/// Arranca una tanda del colector. Nunca se llama solo: únicamente desde
-/// el botón. Sin clave o sin pool, avisa y no hace nada.
-fn start_collector(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
-    let (riot, store, config) = {
-        let guard = ctx.state.lock().unwrap();
+/// Arranca una tanda del colector, manual (botón) o automática
+/// (programador, solo con el ajuste activado). Sin clave o sin pool
+/// no hace nada y devuelve `false`.
+fn start_collector(ctx: &AppCtx, weak: &slint::Weak<AppWindow>, automatic: bool) -> bool {
+    let (riot, store, config, before_samples) = {
+        let mut guard = ctx.state.lock().unwrap();
         if guard.collector_progress.lock().unwrap().running {
-            return;
+            return false;
         }
         let Some(riot) = guard.riot.clone() else {
             drop(guard);
-            let _ = weak.upgrade_in_event_loop(|ui| {
-                ui.set_collector_status(SharedString::from(
-                    "El colector necesita tu clave de Riot: configúrala en «Ajustes de la API de Riot».",
-                ));
-                ui.set_show_settings(true);
-            });
-            return;
+            if !automatic {
+                let _ = weak.upgrade_in_event_loop(|ui| {
+                    ui.set_collector_status(SharedString::from(
+                        "El colector necesita tu clave de Riot: configúrala en «Ajustes de la API de Riot».",
+                    ));
+                    ui.set_show_settings(true);
+                });
+            }
+            return false;
         };
         let Some(store) = guard.store.clone() else {
             drop(guard);
-            let _ = weak.upgrade_in_event_loop(|ui| {
-                ui.set_collector_status(SharedString::from(
-                    "No se pudo abrir el almacén local del colector.",
-                ));
-            });
-            return;
+            if !automatic {
+                let _ = weak.upgrade_in_event_loop(|ui| {
+                    ui.set_collector_status(SharedString::from(
+                        "No se pudo abrir el almacén local del colector.",
+                    ));
+                });
+            }
+            return false;
         };
         if guard.settings.pool.is_empty() {
             drop(guard);
-            let _ = weak.upgrade_in_event_loop(|ui| {
-                ui.set_collector_status(SharedString::from(
-                    "Define primero tu pool (Campeón Rol por línea) y pulsa «Guardar pool».",
-                ));
-            });
-            return;
+            if !automatic {
+                let _ = weak.upgrade_in_event_loop(|ui| {
+                    ui.set_collector_status(SharedString::from(
+                        "Define primero tu pool (Campeón Rol por línea) y pulsa «Guardar pool».",
+                    ));
+                });
+            }
+            return false;
         }
         let Some(dd) = guard.dd.clone() else {
             drop(guard);
-            let _ = weak.upgrade_in_event_loop(|ui| {
-                ui.set_collector_status(SharedString::from(
-                    "Espera a que cargue Data Dragon para saber el parche actual.",
-                ));
-            });
-            return;
+            if !automatic {
+                let _ = weak.upgrade_in_event_loop(|ui| {
+                    ui.set_collector_status(SharedString::from(
+                        "Espera a que cargue Data Dragon para saber el parche actual.",
+                    ));
+                });
+            }
+            return false;
         };
         let Some(patch) = patch_of_version(&dd.version) else {
-            return;
+            return false;
         };
         let mode = RankedMode::from_queue_id(guard.settings.collector_queue_id)
             .unwrap_or(RankedMode::SoloDuo);
@@ -3776,30 +4157,71 @@ fn start_collector(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
                     guard.settings.collector_division.clone(),
                 )
             });
+        // Con poca cobertura se abren semillas de divisiones vecinas;
+        // con la pool cubierta, solo el bracket propio.
+        let report = coverage_report(&store, &guard.settings.pool, mode, &patch);
+        let neighbor_brackets = if pool_needs_neighbor_seeds(&report) {
+            neighboring_brackets(&tier, &division)
+        } else {
+            Vec::new()
+        };
+        let before_samples: Vec<CollectorRunPoolSample> = report
+            .entries
+            .iter()
+            .map(|entry| CollectorRunPoolSample {
+                champion_id: entry.entry.champion_id,
+                role: entry.entry.role,
+                sample_before: entry.sample,
+                sample_after: entry.sample,
+            })
+            .collect();
         let config = CollectorConfig {
             mode,
             tier,
             division,
             patch,
             pool: guard.settings.pool.clone(),
+            neighbor_brackets,
             max_seeds: 60,
             matches_per_seed: 20,
             max_new_matches: 200,
         };
         guard.collector_stop.store(false, Ordering::Relaxed);
-        (riot, store, config)
+        guard.collector_automatic = automatic;
+        guard.collector_stop_reason = None;
+        guard.collector_paused_for_phase = false;
+        (riot, store, config, before_samples)
     };
 
     ctx.log.log(&format!(
-        "colector iniciado por el usuario: {} {} {} parche {} pool {} campeones",
+        "colector {} iniciado: {} {} {} parche {} pool {} campeones{}",
+        if automatic { "automático" } else { "manual" },
         config.mode.label_es(),
         config.tier,
         config.division,
         config.patch,
-        config.pool.len()
+        config.pool.len(),
+        if config.neighbor_brackets.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " · semillas también de {}",
+                config
+                    .neighbor_brackets
+                    .iter()
+                    .map(|(tier, division)| format!("{tier} {division}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        }
     ));
-    let progress_arc = ctx.state.lock().unwrap().collector_progress.clone();
-    let stop = ctx.state.lock().unwrap().collector_stop.clone();
+    let (progress_arc, stop) = {
+        let guard = ctx.state.lock().unwrap();
+        (
+            guard.collector_progress.clone(),
+            guard.collector_stop.clone(),
+        )
+    };
     {
         let mut progress = progress_arc.lock().unwrap();
         *progress = CollectorProgress {
@@ -3812,21 +4234,83 @@ fn start_collector(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
         ui.set_collector_running(true);
         ui.set_collector_status(SharedString::from("Arrancando el colector…"));
     });
+    paint_auto_collect_status(ctx, weak);
 
+    let started_at = rift_core::model::now_unix() as i64;
     let ctx = ctx.clone();
+    let weak = weak.clone();
     ctx.handle.clone().spawn(async move {
-        let collector = Collector::new(riot, store, stop);
+        let collector = Collector::new(riot, store.clone(), stop.clone());
         let progress_for_callback = progress_arc.clone();
         let result = collector
             .run(&config, move |progress| {
                 *progress_for_callback.lock().unwrap() = progress.clone();
             })
             .await;
-        if let Err(e) = result {
-            let mut progress = progress_arc.lock().unwrap();
-            progress.running = false;
-            progress.message = format!("El colector se detuvo con un error: {e}");
-            ctx.log.log(&format!("colector con error: {e}"));
+        let progress = match result {
+            Ok(progress) => progress,
+            Err(e) => {
+                ctx.log.log(&format!("colector con error: {e}"));
+                let mut progress = progress_arc.lock().unwrap();
+                progress.running = false;
+                progress.errors += 1;
+                progress.message = format!("El colector se detuvo con un error: {e}");
+                progress.clone()
+            }
+        };
+        let finished_at = rift_core::model::now_unix() as i64;
+        let after_samples: Vec<CollectorRunPoolSample> = before_samples
+            .iter()
+            .map(|sample| CollectorRunPoolSample {
+                sample_after: store.observation_count(
+                    sample.champion_id,
+                    sample.role,
+                    config.mode,
+                    &config.patch,
+                ),
+                ..sample.clone()
+            })
+            .collect();
+        store.record_collector_run(
+            &CollectorRunRecord {
+                automatic,
+                mode: config.mode,
+                patch: config.patch.clone(),
+                started_at_unix: started_at,
+                finished_at_unix: finished_at,
+                new_matches: progress.matches_processed as u64,
+                skipped_matches: progress.matches_skipped as u64,
+                errors: progress.errors as u64,
+                stopped: stop.load(Ordering::Relaxed),
+            },
+            &after_samples,
+        );
+        {
+            let mut guard = ctx.state.lock().unwrap();
+            let stop_reason = guard.collector_stop_reason;
+            guard.collector_automatic = false;
+            guard.collector_stop_reason = None;
+            if automatic {
+                if stop_reason == Some(CollectorStopReason::BusyPhase) {
+                    // Pausa, no tanda completa: reintento corto tras la
+                    // selección/partida en vez de esperar la cadencia.
+                    guard.collector_paused_for_phase = true;
+                    guard.next_auto_collect_at_unix = Some(finished_at + AUTO_COLLECT_RETRY_SECS);
+                } else {
+                    guard.next_auto_collect_at_unix =
+                        Some(finished_at + AUTO_COLLECT_INTERVAL_SECS);
+                }
+            }
         }
+        ctx.log.log(&format!(
+            "colector {} terminado: {} partidas nuevas, {} descartadas, {} errores",
+            if automatic { "automático" } else { "manual" },
+            progress.matches_processed,
+            progress.matches_skipped,
+            progress.errors
+        ));
+        paint_coverage(&ctx, &weak);
+        paint_auto_collect_status(&ctx, &weak);
     });
+    true
 }

@@ -7,6 +7,7 @@
 
 pub mod cache;
 pub mod collector;
+pub mod coverage;
 pub mod datadragon;
 pub mod diag;
 pub mod draft;

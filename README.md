@@ -135,6 +135,21 @@ fuentes— vive plegado a un clic. Diseño y decisiones en
   partidas y winrate. Tus partidas se cachean en local (resumen sin
   PUUIDs) y solo se descargan las nuevas. Sin clave no hay llamadas a
   Riot y las tarjetas muestran lo guardado en local, si lo hay.
+- **Colector automático y cobertura (v0.10, opcional)**: ajuste
+  «Recolectar automáticamente», desactivado por defecto. Con clave y pool,
+  lanza una tanda cada 45 minutos mientras la app está abierta —al abrir,
+  si la última tanda registrada fue hace más de 45 minutos— y se pausa si
+  entras en selección o partida, para que tus peticiones interactivas
+  tengan prioridad sobre el limitador compartido; reintenta a los 2
+  minutos de terminar. Nunca arranca sin clave, sin pool o con el ajuste
+  apagado, y se detiene al desactivarlo. El panel **Cobertura de tu pool**
+  (Ajustes → Colector local) enseña por campeón y rol la muestra del
+  parche actual con barras hacia n=50 (variante Mayor winrate) y n=500
+  (manda lo local), la muestra del parche anterior sin sumarla, partidas
+  totales y del parche, última tanda y una estimación de tandas restantes
+  solo cuando hay ganancia observada en tandas anteriores. Con algún
+  campeón por debajo de n=50, las semillas también vienen de las
+  divisiones vecinas de tu bracket (el propio conserva dos tercios).
 - **Guardarraíl opcional (v0.6)**: aviso en la app tras X derrotas
   seguidas o Y partidas ranked hoy, configurable y apagado por defecto
   (0 = apagado). Sale una vez por umbral y día, sin sonidos ni bloqueos:
@@ -194,8 +209,9 @@ como en la v0.2.
    Windows, Keychain en macOS, Secret Service en Linux), nunca en archivos
    de la app ni en el log. Puedes borrarla desde los mismos ajustes.
 3. En **Colector local**, define tu pool (un «Campeón Rol» por línea, o
-   «Proponer desde mi maestría» y ajusta) y pulsa **Iniciar colector**.
-   Nunca arranca solo. Muestrea semillas de tu tier/división (tu rango
+   «Proponer desde mi maestría» y ajusta) y pulsa **Iniciar colector**,
+   o activa **Recolectar automáticamente** para tandas cada 45 minutos
+   con la app abierta (se pausa en selección y partida). Muestrea semillas de tu tier/división (tu rango
    real si hay perfil; si no, el respaldo manual de los selectores), pide
    sus partidas recientes de la cola elegida y procesa las del parche
    actual, con timeline solo si juega un campeón de tu pool. Puedes
@@ -204,7 +220,9 @@ como en la v0.2.
    hasta 200 partidas nuevas; con el ritmo de la clave personal eso lleva
    del orden de diez minutos. Para llegar a n=500 en un campeón de la
    pool harán falta varias tandas repartidas en días (las semillas no se
-   reescanean antes de 6 horas).
+   reescanean antes de 6 horas). El panel de cobertura estima cuántas
+   tandas faltan con la ganancia media observada de tus tandas; sin
+   ganancia registrada no estima nada.
 4. La regla de fuente es fija y visible en la interfaz: muestra local
    ≥ 500 → manda tu colector (etiquetado «Local · parche X · n=…») y OP.GG
    queda como contraste; muestra menor → manda OP.GG y la local se enseña

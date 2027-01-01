@@ -23,6 +23,13 @@ export struct VariantItem {
     selected: bool,
 }
 
+export struct CoverageItem {
+    title: string,
+    detail: string,
+    local-progress: float,
+    winrate-progress: float,
+}
+
 export struct MatchupItem {
     icon: image,
     label: string,
@@ -228,6 +235,22 @@ component VariantCard inherits Rectangle {
     touch := TouchArea {
         clicked => { root.clicked(); }
         mouse-cursor: pointer;
+    }
+}
+
+// Barra de progreso fina para la cobertura del colector.
+component ProgressBar inherits Rectangle {
+    in property <float> value: 0;
+    in property <color> accent: Theme.teal;
+    height: 6px;
+    border-radius: 3px;
+    background: #ffffff14;
+    Rectangle {
+        x: 0px;
+        width: parent.width * clamp(root.value, 0, 1);
+        height: parent.height;
+        border-radius: 3px;
+        background: root.accent;
     }
 }
 
@@ -733,6 +756,10 @@ export component AppWindow inherits Window {
     in property <bool> has-api-key: false;
     in property <string> settings-status: "";
     in property <string> collector-status: "";
+    in-out property <bool> auto-collect: false;
+    in property <string> auto-collect-status: "";
+    in property <string> coverage-note: "";
+    in property <[CoverageItem]> coverage-items;
     in property <string> collector-bracket-label: "";
     in property <bool> collector-running: false;
     in property <[string]> platform-names;
@@ -812,6 +839,7 @@ export component AppWindow inherits Window {
     callback propose-pool-clicked();
     callback collector-start-clicked();
     callback collector-stop-clicked();
+    callback auto-collect-changed(bool);
     callback tier-selected(string);
     callback division-selected(string);
     callback collector-mode-selected(string);
@@ -1541,7 +1569,19 @@ export component AppWindow inherits Window {
                                     Card {
                                         SectionTitle { text: "Colector local"; }
                                         Caption {
-                                            text: "Muestrea partidas de tu bracket para tu pool. Solo arranca cuando lo pulsas; todo queda en tu equipo.";
+                                            text: "Muestrea partidas de tu bracket para tu pool. Todo queda en tu equipo.";
+                                        }
+                                        CheckBox {
+                                            min-width: 0px;
+                                            text: "Recolectar automáticamente";
+                                            checked <=> root.auto-collect;
+                                            toggled => { root.auto-collect-changed(root.auto-collect); }
+                                        }
+                                        Caption {
+                                            text: "Tanda cada 45 min con la app abierta. Se pausa en selección y en partida.";
+                                        }
+                                        if root.auto-collect-status != "": Caption {
+                                            text: root.auto-collect-status;
                                         }
                                         Label { text: "TU POOL · CAMPEÓN ROL POR LÍNEA"; }
                                         TextEdit {
@@ -1596,6 +1636,33 @@ export component AppWindow inherits Window {
                                             clicked => { root.collector-stop-clicked(); }
                                         }
                                         if root.collector-status != "": Caption { text: root.collector-status; }
+                                        Divider { }
+                                        SectionTitle { text: "Cobertura de tu pool"; }
+                                        if root.coverage-note != "": Caption { text: root.coverage-note; }
+                                        if root.coverage-items.length == 0: Caption {
+                                            text: "Define tu pool para ver su cobertura.";
+                                        }
+                                        for item in root.coverage-items: VerticalLayout {
+                                            spacing: 4px;
+                                            HorizontalLayout {
+                                                spacing: 8px;
+                                                Text {
+                                                    text: item.title;
+                                                    color: Theme.text;
+                                                    font-size: 13px;
+                                                    font-weight: 700;
+                                                    overflow: elide;
+                                                    horizontal-stretch: 1;
+                                                    min-width: 0px;
+                                                }
+                                            }
+                                            ProgressBar { value: item.local-progress; accent: Theme.gold; }
+                                            ProgressBar { value: item.winrate-progress; accent: Theme.teal; }
+                                            Caption { text: item.detail; }
+                                        }
+                                        Caption {
+                                            text: "Barra dorada: hacia n=500 (manda lo local). Barra teal: hacia n=50 (variante Mayor winrate).";
+                                        }
                                     }
 
                                     Card {

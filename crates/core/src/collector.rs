@@ -6,8 +6,11 @@
 //!   detalle solo de las no vistas y del parche actual.
 //! - Timeline solo si en la partida juega un campeón de tu pool
 //!   (orden de habilidades y de compra).
-//! - Nunca arranca solo: lo lanza el botón de la UI y se puede detener;
-//!   al reanudar no reprocesa partidas ya vistas (dedupe en SQLite).
+//! - Lo lanza el botón de la UI o, si el usuario lo activó, el
+//!   programador automático de la app (ver `coverage`); se puede
+//!   detener y al reanudar no reprocesa partidas ya vistas (dedupe
+//!   en SQLite). Con poca cobertura, las semillas pueden venir también
+//!   de divisiones vecinas del bracket.
 //! - El ritmo lo marca el limitador de clave personal del cliente Riot;
 //!   un 429 se respeta esperando `Retry-After` dentro del cliente.
 
@@ -84,6 +87,10 @@ pub struct CollectorConfig {
     /// Parche actual ("16.24"); solo se procesan partidas de este parche.
     pub patch: String,
     pub pool: Vec<PoolEntry>,
+    /// Divisiones vecinas de las que también sembrar cuando la pool
+    /// tiene poca cobertura. Vacío = solo el bracket propio. El
+    /// bracket propio conserva la mayoría de las semillas.
+    pub neighbor_brackets: Vec<(String, String)>,
     /// Semillas a reunir por tanda.
     pub max_seeds: usize,
     /// Partidas recientes a mirar por semilla.
@@ -99,6 +106,38 @@ impl CollectorConfig {
         ids.dedup();
         ids
     }
+}
+
+/// Divisiones vecinas de un bracket, de más cercana a más lejana en
+/// la escalera. En los extremos se cruza de tier (Oro I ↔ Platino IV).
+/// En apex (Master+) no hay divisiones vecinas útiles: la escalera es
+/// por LP y sembrar de Diamante mezclaría otro nivel de juego.
+pub fn neighboring_brackets(tier: &str, division: &str) -> Vec<(String, String)> {
+    const TIERS: [&str; 7] = [
+        "IRON", "BRONZE", "SILVER", "GOLD", "PLATINUM", "EMERALD", "DIAMOND",
+    ];
+    const DIVISIONS: [&str; 4] = ["IV", "III", "II", "I"];
+    let Some(tier_index) = TIERS.iter().position(|t| *t == tier) else {
+        return Vec::new();
+    };
+    let Some(division_index) = DIVISIONS.iter().position(|d| *d == division) else {
+        return Vec::new();
+    };
+    // Posición lineal en la escalera: cada tier son 4 divisiones.
+    let position = tier_index * 4 + division_index;
+    let mut neighbors = Vec::new();
+    for delta in [1isize, -1] {
+        let neighbor = position as isize + delta;
+        if neighbor < 0 || neighbor >= (TIERS.len() * 4) as isize {
+            continue;
+        }
+        let neighbor = neighbor as usize;
+        neighbors.push((
+            TIERS[neighbor / 4].to_string(),
+            DIVISIONS[neighbor % 4].to_string(),
+        ));
+    }
+    neighbors
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -207,35 +246,60 @@ impl<S: MatchSource> Collector<S> {
         on_progress(&progress);
 
         // Semillas: páginas de la escalera hasta reunir las pedidas.
+        // Con divisiones vecinas (poca cobertura), el bracket propio
+        // se queda con dos tercios y las vecinas completan el resto;
+        // si un bracket da pocas semillas, el siguiente rellena.
+        let mut brackets: Vec<(String, String, usize)> = Vec::new();
+        if config.neighbor_brackets.is_empty() {
+            brackets.push((
+                config.tier.clone(),
+                config.division.clone(),
+                config.max_seeds,
+            ));
+        } else {
+            let primary_target = (config.max_seeds * 2).div_ceil(3);
+            brackets.push((config.tier.clone(), config.division.clone(), primary_target));
+            let neighbor_count = config.neighbor_brackets.len();
+            for (index, (tier, division)) in config.neighbor_brackets.iter().enumerate() {
+                let remaining = config.max_seeds - primary_target;
+                let share = remaining * (index + 1) / neighbor_count;
+                brackets.push((tier.clone(), division.clone(), primary_target + share));
+            }
+        }
         let mut seeds: Vec<String> = Vec::new();
-        let mut page = 1u32;
-        while seeds.len() < config.max_seeds && !self.stopped() {
-            match self
-                .source
-                .seed_puuids(config.mode, &config.tier, &config.division, page)
-                .await
-            {
-                Ok(puuids) => {
-                    if puuids.is_empty() {
-                        break;
-                    }
-                    for puuid in puuids {
-                        if !seeds.contains(&puuid) {
-                            seeds.push(puuid);
+        'brackets: for (tier, division, target) in &brackets {
+            let mut page = 1u32;
+            while seeds.len() < *target && !self.stopped() {
+                match self
+                    .source
+                    .seed_puuids(config.mode, tier, division, page)
+                    .await
+                {
+                    Ok(puuids) => {
+                        if puuids.is_empty() {
+                            break;
                         }
+                        for puuid in puuids {
+                            if seeds.len() >= *target {
+                                break;
+                            }
+                            if !seeds.contains(&puuid) {
+                                seeds.push(puuid);
+                            }
+                        }
+                        page += 1;
                     }
-                    page += 1;
-                }
-                Err(RiotError::InvalidKey(status)) => {
-                    progress.running = false;
-                    progress.message = RiotError::InvalidKey(status).to_string();
-                    on_progress(&progress);
-                    return Ok(progress);
-                }
-                Err(e) => {
-                    progress.errors += 1;
-                    progress.last_error = Some(e.to_string());
-                    break;
+                    Err(RiotError::InvalidKey(status)) => {
+                        progress.running = false;
+                        progress.message = RiotError::InvalidKey(status).to_string();
+                        on_progress(&progress);
+                        return Ok(progress);
+                    }
+                    Err(e) => {
+                        progress.errors += 1;
+                        progress.last_error = Some(e.to_string());
+                        break 'brackets;
+                    }
                 }
             }
         }
@@ -381,6 +445,7 @@ mod tests {
     struct FakeSource {
         detail_calls: Mutex<Vec<String>>,
         timeline_calls: Mutex<Vec<String>>,
+        seed_calls: Mutex<Vec<(String, String, u32)>>,
     }
 
     fn detail(id: &str, patch_version: &str, champion_id: i64) -> MatchDetail {
@@ -395,14 +460,24 @@ mod tests {
         async fn seed_puuids(
             &self,
             _mode: RankedMode,
-            _tier: &str,
-            _division: &str,
+            tier: &str,
+            division: &str,
             page: u32,
         ) -> Result<Vec<String>, RiotError> {
-            if page == 1 {
+            self.seed_calls
+                .lock()
+                .unwrap()
+                .push((tier.to_string(), division.to_string(), page));
+            if page != 1 {
+                return Ok(vec![]);
+            }
+            if tier == "GOLD" && division == "II" {
                 Ok(vec!["seed-1".into(), "seed-2".into()])
             } else {
-                Ok(vec![])
+                Ok(vec![
+                    format!("seed-{tier}-{division}-1"),
+                    format!("seed-{tier}-{division}-2"),
+                ])
             }
         }
 
@@ -450,6 +525,7 @@ mod tests {
                 champion_name: "Warwick".into(),
                 role: Role::Jungle,
             }],
+            neighbor_brackets: Vec::new(),
             max_seeds: 10,
             matches_per_seed: 20,
             max_new_matches: 0,
@@ -481,6 +557,47 @@ mod tests {
         let progress = collector.run(&config(), |_| {}).await.unwrap();
         assert_eq!(progress.matches_processed, 0);
         assert_eq!(store.processed_matches(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn neighboring_brackets_cross_tiers_and_skip_apex() {
+        assert_eq!(
+            neighboring_brackets("GOLD", "II"),
+            vec![
+                ("GOLD".to_string(), "I".to_string()),
+                ("GOLD".to_string(), "III".to_string()),
+            ]
+        );
+        assert_eq!(
+            neighboring_brackets("GOLD", "I")[0],
+            ("PLATINUM".to_string(), "IV".to_string())
+        );
+        assert_eq!(
+            neighboring_brackets("IRON", "IV"),
+            vec![("IRON".to_string(), "III".to_string())]
+        );
+        assert!(neighboring_brackets("MASTER", "I").is_empty());
+        assert!(neighboring_brackets("GOLD", "V").is_empty());
+    }
+
+    #[tokio::test]
+    async fn neighbor_brackets_fill_seeds_when_coverage_is_low() {
+        let dir = std::env::temp_dir().join(format!(
+            "rift-collector-neighbors-{}-{}",
+            std::process::id(),
+            now_unix()
+        ));
+        let store = Arc::new(Store::open(&dir.join("collector.db")).unwrap());
+        let source = FakeSource::default();
+        let mut config = config();
+        config.max_seeds = 6;
+        config.neighbor_brackets = neighboring_brackets("GOLD", "II");
+        let collector = Collector::new(source, store, Arc::new(AtomicBool::new(false)));
+        let progress = collector.run(&config, |_| {}).await.unwrap();
+        // 2 del bracket propio + 2 + 2 de las vecinas.
+        assert_eq!(progress.seeds_total, 6);
+        assert_eq!(progress.seeds_done, 6);
         let _ = std::fs::remove_dir_all(dir);
     }
 
