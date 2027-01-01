@@ -58,6 +58,12 @@ impl<T> CountedOption<T> {
         let popularity = self.games as f64 / (self.games as f64 + 30.0);
         adjusted * popularity
     }
+
+    /// Winrate con shrinkage hacia 0.5 (prior de 50 partidas), sin el
+    /// factor de popularidad: para comparar variantes por rendimiento.
+    pub fn adjusted_win_rate(&self) -> f64 {
+        (self.wins as f64 + 25.0) / (self.games as f64 + 50.0)
+    }
 }
 
 /// Página de runas completa tal como se jugó.
@@ -249,12 +255,66 @@ impl ChampionAggregate {
             synergies: Vec::new(),
             opgg_url: None,
             source_note: None,
+            variant_label: None,
             fetched_at_unix: now_unix(),
         };
         rec.normalize_purchase_order();
         Some(rec)
     }
+
+    /// Alternativa local de mayor winrate (v0.8): la página de runas
+    /// con mejor winrate ajustado (shrinkage) entre las que tienen
+    /// muestra suficiente, sobre la misma base de objetos/hechizos que
+    /// la recomendación local. La muestra y el winrate devueltos son
+    /// los de ESA página, no los del campeón: es lo que se está
+    /// comparando. Si ninguna página llega al mínimo, `None`.
+    pub fn winrate_alternative(
+        &self,
+        champion_id: i64,
+        champion_name: &str,
+        role: Role,
+        mode: RankedMode,
+        patch: &str,
+        champion_name_of: impl Fn(i64) -> String,
+    ) -> Option<Recommendation> {
+        let page = self
+            .rune_pages
+            .iter()
+            .filter(|page| {
+                page.games >= WINRATE_VARIANT_MIN_SAMPLE && page.value.rune_ids.len() == 9
+            })
+            .max_by(|a, b| {
+                a.adjusted_win_rate()
+                    .partial_cmp(&b.adjusted_win_rate())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.games.cmp(&b.games))
+            })?;
+        let mut rec = self.to_recommendation(
+            champion_id,
+            champion_name,
+            role,
+            mode,
+            patch,
+            champion_name_of,
+        )?;
+        rec.primary_style_id = page.value.primary_style_id;
+        rec.sub_style_id = page.value.sub_style_id;
+        rec.rune_ids = page.value.rune_ids.clone();
+        rec.sample_size = Some(page.games);
+        rec.win_rate = Some(page.win_rate());
+        rec.source_note = Some(format!(
+            "Página de runas local con mejor winrate ajustado: {:.1}% en n={} \
+             (objetos y hechizos, los de la recomendación local).",
+            page.win_rate() * 100.0,
+            page.games
+        ));
+        Some(rec)
+    }
 }
+
+/// Muestra mínima de una página de runas local para ofrecerse como
+/// variante «Mayor winrate»: por debajo, el winrate es ruido.
+pub const WINRATE_VARIANT_MIN_SAMPLE: u64 = 50;
 
 /// Prioridad Q/W/E desde la secuencia más común: orden por cuántas veces
 /// se sube cada habilidad en los primeros 9 niveles (sin la definitiva).

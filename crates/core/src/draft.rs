@@ -818,6 +818,7 @@ mod tests {
             synergies: vec![],
             opgg_url: None,
             source_note: None,
+            variant_label: None,
             fetched_at_unix: 0,
         }
     }

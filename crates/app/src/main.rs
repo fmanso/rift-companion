@@ -5,8 +5,7 @@ use rift_core::collector::{Collector, CollectorConfig, CollectorProgress};
 use rift_core::datadragon::{cache_icon, DataDragon};
 use rift_core::diag::DiagLog;
 use rift_core::draft::{
-    analyze_composition, rank_pool_picks, situational_plan, suggest_bans, MatchupEvidence,
-    PoolChampionData,
+    analyze_composition, rank_pool_picks, suggest_bans, MatchupEvidence, PoolChampionData,
 };
 use rift_core::lcu::LcuClient;
 use rift_core::model::{
@@ -14,7 +13,7 @@ use rift_core::model::{
     RankedGate, RankedMode, Recommendation, Role,
 };
 use rift_core::preset::load_presets;
-use rift_core::provider::{CompositeProvider, RecommendationProvider};
+use rift_core::provider::{CompositeProvider, RecommendationBundle, RecommendationProvider};
 use rift_core::riot::{
     is_apex_tier, riot_client_if_configured, tier_label_es, ChampionMastery, LeagueEntry, Platform,
     RiotAccount, RiotClient, DIVISIONS, PLATFORMS, TIERS,
@@ -26,6 +25,9 @@ use rift_core::session::{
 };
 use rift_core::settings::{parse_pool_text, pool_to_text, AppSettings};
 use rift_core::store::Store;
+use rift_core::variants::{
+    apply_key, auto_apply_variant, build_variants, ApplyKey, VariantId, VariantSet,
+};
 use slint::{Image, ModelRc, SharedString, VecModel};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -63,9 +65,21 @@ struct AppState {
     dd: Option<Arc<DataDragon>>,
     provider: Option<Arc<CompositeProvider>>,
     recommendation: Option<Recommendation>,
+    /// Bundle completo de la última recomendación (principal, contraste
+    /// y alternativa local) para construir las variantes sin refetch.
+    bundle: Option<RecommendationBundle>,
+    /// Variantes de build actuales y la elegida (v0.8).
+    variants: Option<VariantSet>,
+    selected_variant: Option<VariantId>,
+    /// El usuario eligió variante a mano en esta selección: el
+    /// recálculo por draft no le cambia la selección.
+    variant_user_chose: bool,
     /// Recomendación de la otra fuente (contraste etiquetado).
     contrast: Option<Recommendation>,
     showing_contrast: bool,
+    /// El contraste ya es la variante «Mayor winrate»: no se ofrece
+    /// además como toggle en el plegable de fuente.
+    contrast_is_variant: bool,
     decision_note: String,
     settings: AppSettings,
     riot: Option<RiotClient>,
@@ -108,10 +122,11 @@ struct AppState {
     /// Peticiones nuevas a OP.GG que quedan en esta selección para el
     /// asistente de draft (la caché y el dato local no gastan).
     draft_fetch_budget: usize,
-    /// Variante situacional calculada sobre la recomendación principal.
-    situational_variant: Option<Recommendation>,
-    /// Combinación ya auto-aplicada (o aplicada a mano): no se repite.
-    auto_applied_key: Option<(i64, Role, RankedMode, String)>,
+    /// Combinación ya auto-aplicada: no se repite.
+    auto_applied_key: Option<ApplyKey>,
+    /// Combinación aplicada a mano en esta selección: el automático
+    /// no sobrescribe la elección del usuario.
+    manual_applied_key: Option<ApplyKey>,
 }
 
 /// Máximo de peticiones nuevas a OP.GG por selección para el draft.
@@ -613,7 +628,7 @@ fn paint_source_block(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
             guard.decision_note.clone(),
             contrast_text,
             contrast_button_label(guard.showing_contrast, guard.contrast.as_ref()),
-            guard.contrast.is_some(),
+            guard.contrast.is_some() && !guard.contrast_is_variant,
         )
     };
     let _ = weak.upgrade_in_event_loop(move |ui| {
@@ -621,6 +636,127 @@ fn paint_source_block(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
         ui.set_has_contrast(has_contrast);
         ui.set_contrast_text(SharedString::from(contrast_text.as_str()));
         ui.set_contrast_button_label(SharedString::from(button_label.as_str()));
+    });
+}
+
+/// Meta corta de una variante para su tarjeta: fuente y WR/muestra.
+fn variant_meta(rec: &Recommendation) -> String {
+    let source = if rec.source.is_local() {
+        "Local"
+    } else if matches!(rec.source, rift_core::model::RecommendationSource::Preset) {
+        "Preset"
+    } else {
+        "OP.GG"
+    };
+    match (rec.win_rate, rec.sample_size) {
+        (Some(rate), Some(sample)) => format!("{source} · {:.1}% WR · n={sample}", rate * 100.0),
+        (Some(rate), None) => format!("{source} · {:.1}% WR", rate * 100.0),
+        _ => source.to_string(),
+    }
+}
+
+/// Reconstruye las variantes de build desde el bundle guardado y el
+/// draft visible, sin red. Respeta la variante elegida a mano; si no
+/// hubo elección manual, la seleccionada es la recomendada (así el
+/// auto-aplicar sigue al draft). Pinta selector, nota y la build de
+/// la variante seleccionada.
+fn rebuild_variants(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
+    let snapshot = {
+        let guard = ctx.state.lock().unwrap();
+        let (Some(bundle), Some(dd)) = (guard.bundle.clone(), guard.dd.clone()) else {
+            return;
+        };
+        let enemy_ids: Vec<i64> = guard
+            .draft_state
+            .as_ref()
+            .map(|draft| {
+                draft
+                    .enemy_picks
+                    .iter()
+                    .map(|pick| pick.champion_id)
+                    .collect()
+            })
+            .unwrap_or_default();
+        (
+            bundle,
+            dd,
+            enemy_ids,
+            guard.selected_variant,
+            guard.variant_user_chose,
+            guard.enemy_lane_champion_id,
+        )
+    };
+    let (bundle, dd, enemy_ids, previous_selected, user_chose, enemy_lane) = snapshot;
+    let enemy_comp = analyze_composition(&enemy_ids, |id| dd.champion_profile(id).cloned());
+    let set = build_variants(
+        &bundle,
+        dd.champion_profile(bundle.main.champion_id),
+        &enemy_comp,
+        |id| {
+            dd.champion(id)
+                .map(|c| c.name.clone())
+                .unwrap_or_else(|| format!("Campeón {id}"))
+        },
+        |id| dd.item_name(id).unwrap_or("Objeto").to_string(),
+        |id| dd.is_item(id),
+    );
+    let selected_id = match (user_chose, previous_selected) {
+        (true, Some(id)) if set.get(id).is_some() => id,
+        _ => set.recommended().id,
+    };
+    let selected = set.get(selected_id).unwrap().clone();
+    // El contraste local que ya es la variante Mayor winrate no se
+    // ofrece además como toggle: sería duplicar la misma opción.
+    let contrast_is_variant = match (&bundle.contrast, set.get(VariantId::BestWinRate)) {
+        (Some(contrast), Some(best)) => {
+            contrast.source.is_local()
+                && best.recommendation.rune_ids == contrast.rune_ids
+                && best.recommendation.purchase_sequence() == contrast.purchase_sequence()
+        }
+        _ => false,
+    };
+    let items: Vec<VariantItem> = set
+        .variants
+        .iter()
+        .map(|variant| VariantItem {
+            title: SharedString::from(variant.title),
+            meta: SharedString::from(variant_meta(&variant.recommendation).as_str()),
+            recommended: variant.recommended,
+            selected: variant.id == selected_id,
+        })
+        .collect();
+    let mut note_parts = vec![selected.when_es.clone()];
+    if let Some(reason) = &selected.recommend_reason {
+        note_parts.push(format!("Recomendada: {reason}"));
+    }
+    if !selected.changes.is_empty() {
+        note_parts.push(format!("Cambia: {}", selected.changes.join(" · ")));
+    }
+    let variant_note = note_parts.join(" — ");
+    let missing_note = set.missing_winrate_note.clone().unwrap_or_default();
+    {
+        let mut guard = ctx.state.lock().unwrap();
+        guard.variants = Some(set);
+        guard.selected_variant = Some(selected_id);
+        guard.recommendation = Some(selected.recommendation.clone());
+        guard.contrast_is_variant = contrast_is_variant;
+    }
+    let cache_dir = ctx.paths.cache_dir.clone();
+    let rec = selected.recommendation;
+    let ctx2 = ctx.clone();
+    let weak2 = weak.clone();
+    ctx.handle.clone().spawn(async move {
+        let payload = build_payload(&rec, &dd, &cache_dir, enemy_lane).await;
+        let _ = weak2.upgrade_in_event_loop(move |ui| {
+            ui.set_variant_items(ModelRc::new(VecModel::from(items)));
+            ui.set_variant_note(SharedString::from(variant_note.as_str()));
+            ui.set_missing_winrate_note(SharedString::from(missing_note.as_str()));
+            if !ui.get_unsupported_mode() {
+                apply_payload(&ui, payload);
+            }
+        });
+        paint_source_block(&ctx2, &weak2);
+        maybe_auto_apply(&ctx2, &weak2);
     });
 }
 
@@ -1333,7 +1469,7 @@ fn refresh_league_snapshot(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
 
 /// Pide la recomendación para el campeón/rol activos (manual o detectado).
 fn fetch_recommendation(ctx: &AppCtx, weak: slint::Weak<AppWindow>, force: bool) {
-    let (champion, role, mode, enemy_lane, provider, dd) = {
+    let (champion, role, mode, provider) = {
         let mut guard = ctx.state.lock().unwrap();
         // Puerta solo-rankeds: con partida activa no ranked no se pide nada,
         // ni siquiera en modo manual.
@@ -1348,9 +1484,7 @@ fn fetch_recommendation(ctx: &AppCtx, weak: slint::Weak<AppWindow>, force: bool)
         } else {
             (guard.auto_champion.clone(), guard.auto_role)
         };
-        let (Some(champion), Some(provider), Some(dd)) =
-            (champion, guard.provider.clone(), guard.dd.clone())
-        else {
+        let (Some(champion), Some(provider)) = (champion, guard.provider.clone()) else {
             return;
         };
         let mode = guard.current_mode;
@@ -1359,14 +1493,7 @@ fn fetch_recommendation(ctx: &AppCtx, weak: slint::Weak<AppWindow>, force: bool)
             return;
         }
         guard.last_fetch_key = Some(key);
-        (
-            champion,
-            role,
-            mode,
-            guard.enemy_lane_champion_id,
-            provider,
-            dd,
-        )
+        (champion, role, mode, provider)
     };
 
     ctx.log.log(&format!(
@@ -1389,27 +1516,26 @@ fn fetch_recommendation(ctx: &AppCtx, weak: slint::Weak<AppWindow>, force: bool)
                     bundle.main.source.label_es(),
                     bundle.decision_note
                 ));
-                let payload =
-                    build_payload(&bundle.main, &dd, &ctx.paths.cache_dir, enemy_lane).await;
                 {
                     let mut guard = ctx.state.lock().unwrap();
-                    guard.recommendation = Some(bundle.main);
-                    guard.contrast = bundle.contrast;
+                    guard.recommendation = Some(bundle.main.clone());
+                    guard.contrast = bundle.contrast.clone();
                     guard.showing_contrast = false;
-                    guard.decision_note = bundle.decision_note;
+                    guard.decision_note = bundle.decision_note.clone();
+                    guard.bundle = Some(bundle);
+                    guard.selected_variant = None;
+                    guard.variant_user_chose = false;
                 }
-                let _ = weak.upgrade_in_event_loop(move |ui| {
-                    apply_payload(&ui, payload);
-                    ui.set_status_message(SharedString::from(
-                        "Recomendación lista. Pulsa «Aplicar al cliente» cuando quieras.",
-                    ));
-                });
+                set_status(
+                    &weak,
+                    "Recomendación lista. Pulsa «Aplicar al cliente» cuando quieras.".into(),
+                );
                 paint_source_block(&ctx, &weak);
                 ensure_profile(&ctx, &weak);
                 ensure_personal_data(&ctx, &weak);
                 paint_personal(&ctx, &weak);
                 refresh_draft(&ctx, &weak);
-                maybe_auto_apply(&ctx, &weak);
+                rebuild_variants(&ctx, &weak);
             }
             Err(e) => {
                 ctx.log.log(&format!("recomendación fallida: {e}"));
@@ -1567,12 +1693,11 @@ fn refresh_draft(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
             provider,
             guard.settings.pool.clone(),
             guard.current_mode,
-            guard.recommendation.clone(),
             guard.profile.is_some(),
             guard.personal_matches.clone(),
         )
     };
-    let (draft, dd, provider, pool, mode, recommendation, has_profile, matches) = snapshot;
+    let (draft, dd, provider, pool, mode, has_profile, matches) = snapshot;
     let ctx = ctx.clone();
     let weak = weak.clone();
     ctx.handle.clone().spawn(async move {
@@ -1715,41 +1840,6 @@ fn refresh_draft(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
             enemy_lane_name.as_deref(),
         );
 
-        // Build situacional sobre la recomendación principal.
-        let plan = recommendation.as_ref().and_then(|rec| {
-            situational_plan(
-                rec,
-                dd.champion_profile(rec.champion_id),
-                &enemy_comp,
-                name_of,
-                |id| dd.is_item(id),
-            )
-        });
-        let situational_text = plan
-            .as_ref()
-            .map(|plan| {
-                plan.adjustments
-                    .iter()
-                    .map(|adjustment| {
-                        let item = dd.item_name(adjustment.item_id).unwrap_or("Objeto");
-                        match adjustment.replaces_item_id {
-                            Some(old) => format!(
-                                "• {item} en vez de {}: {}",
-                                dd.item_name(old).unwrap_or("las botas actuales"),
-                                adjustment.reason
-                            ),
-                            None => format!("• {item}: {}", adjustment.reason),
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            })
-            .unwrap_or_default();
-        {
-            let mut guard = ctx.state.lock().unwrap();
-            guard.situational_variant = plan.map(|plan| plan.variant);
-        }
-
         let draft_note = if pool.is_empty() {
             "Define tu pool en «Colector local» para recibir sugerencias de baneo y ranking de pick."
                 .to_string()
@@ -1804,7 +1894,6 @@ fn refresh_draft(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
         let phase_label = draft.draft_phase.label_es().to_string();
         let comp_ally = ally_comp.summary_es(name_of);
         let comp_enemy = enemy_comp.summary_es(name_of);
-        let has_situational = !situational_text.is_empty();
         let _ = weak.upgrade_in_event_loop(move |ui| {
             if ui.get_unsupported_mode() {
                 return;
@@ -1816,19 +1905,20 @@ fn refresh_draft(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
             ui.set_pick_ranking(ModelRc::new(VecModel::from(ranking_lines)));
             ui.set_comp_ally_text(SharedString::from(comp_ally.as_str()));
             ui.set_comp_enemy_text(SharedString::from(comp_enemy.as_str()));
-            ui.set_has_situational(has_situational);
-            ui.set_situational_text(SharedString::from(situational_text.as_str()));
         });
-        maybe_auto_apply(&ctx, &weak);
+        // El draft cambió: las variantes (y la recomendada) se
+        // recalculan desde el bundle guardado, sin refetch.
+        rebuild_variants(&ctx, &weak);
     });
 }
 
-/// Aplica la recomendación principal automáticamente si el ajuste está
+/// Aplica la variante recomendada automáticamente si el ajuste está
 /// activo y se cumplen todas las condiciones: selección ranked, fase
 /// de pick (nunca baneos), campeón detectado = recomendación, y esa
-/// combinación no se ha aplicado ya. Una vez por campeón+rol+modo+fuente.
+/// combinación no se ha aplicado ya y el usuario no aplicó a mano en
+/// esta selección. Una vez por campeón+rol+modo+fuente+variante.
 fn maybe_auto_apply(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
-    let rec = {
+    let (rec, variant_title) = {
         let mut guard = ctx.state.lock().unwrap();
         if !guard.settings.auto_apply
             || guard.manual_mode
@@ -1846,27 +1936,28 @@ fn maybe_auto_apply(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
         ) {
             return;
         }
-        let Some(rec) = guard.recommendation.clone() else {
+        let Some(set) = guard.variants.clone() else {
             return;
         };
+        // La variante recomendada según el draft, no la última tocada.
+        let Some(variant_id) = auto_apply_variant(
+            &set,
+            guard.auto_applied_key.as_ref(),
+            guard.manual_applied_key.as_ref(),
+        ) else {
+            return;
+        };
+        let variant = set.get(variant_id).unwrap().clone();
+        let rec = variant.recommendation.clone();
         // Solo si la recomendación es del campeón que tienes elegido.
         if guard.auto_champion.as_ref().map(|c| c.id) != Some(rec.champion_id) {
             return;
         }
-        let key = (
-            rec.champion_id,
-            rec.role,
-            rec.mode,
-            rec.source.label_es().to_string(),
-        );
-        if guard.auto_applied_key.as_ref() == Some(&key) {
-            return;
-        }
-        guard.auto_applied_key = Some(key);
-        rec
+        guard.auto_applied_key = Some(apply_key(&rec, variant_id));
+        (rec, variant.title)
     };
     ctx.log.log(&format!(
-        "auto-aplicar: {} {} ({})",
+        "auto-aplicar variante {variant_title}: {} {} ({})",
         rec.champion_name,
         rec.mode.label_es(),
         rec.source.label_es()
@@ -1877,7 +1968,7 @@ fn maybe_auto_apply(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
     ctx.handle.clone().spawn(async move {
         let message = match LcuClient::connect() {
             Ok(client) => format!(
-                "Aplicado automáticamente: {}",
+                "Aplicado automáticamente ({variant_title}): {}",
                 client.apply(&rec).await.summary_es()
             ),
             Err(e) => format!("Auto-aplicar no pudo conectar con el cliente: {e}"),
@@ -2258,7 +2349,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 let mut guard = state.lock().unwrap();
                                 guard.draft_fetch_budget = MAX_DRAFT_FETCHES;
                                 guard.draft_signature = String::new();
-                                guard.situational_variant = None;
+                                guard.variant_user_chose = false;
+                                guard.manual_applied_key = None;
                             }
                             let _ = weak.upgrade_in_event_loop(|ui| {
                                 ui.set_show_postgame(false);
@@ -2519,9 +2611,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let ctx = ctx.clone();
         let weak = ui.as_weak();
         ui.on_apply_clicked(move || {
-            let (recommendation, blocked) = {
+            // Aplica la variante seleccionada (guard.recommendation ya
+            // es su build) y marca la elección manual para que el
+            // automático no la sobrescriba en esta selección.
+            let (recommendation, variant_id, blocked) = {
                 let guard = ctx.state.lock().unwrap();
-                (guard.recommendation.clone(), guard.blocked_message.clone())
+                (
+                    guard.recommendation.clone(),
+                    guard.selected_variant.unwrap_or(VariantId::Principal),
+                    guard.blocked_message.clone(),
+                )
             };
             if let Some(message) = blocked {
                 set_status(&weak, message);
@@ -2531,17 +2630,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 set_status(&weak, "Todavía no hay recomendación que aplicar.".into());
                 return;
             };
+            let variant_title = variant_id.title_es();
             {
                 let mut guard = ctx.state.lock().unwrap();
-                guard.auto_applied_key = Some((
-                    rec.champion_id,
-                    rec.role,
-                    rec.mode,
-                    rec.source.label_es().to_string(),
-                ));
+                guard.manual_applied_key = Some(apply_key(&rec, variant_id));
             }
             ctx.log.log(&format!(
-                "aplicar pedido: {} {} ({})",
+                "aplicar pedido variante {variant_title}: {} {} ({})",
                 rec.champion_name,
                 rec.mode.label_es(),
                 rec.source.label_es()
@@ -2551,7 +2646,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let _ = weak.upgrade_in_event_loop(|ui| ui.set_busy(true));
             ctx.handle.spawn(async move {
                 let message = match LcuClient::connect() {
-                    Ok(client) => client.apply(&rec).await.summary_es(),
+                    Ok(client) => format!(
+                        "Aplicada ({variant_title}): {}",
+                        client.apply(&rec).await.summary_es()
+                    ),
                     Err(e) => format!("No se pudo conectar con el cliente: {e}"),
                 };
                 log.log(&format!("aplicar resultado: {message}"));
@@ -2677,54 +2775,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let ctx = ctx.clone();
         let weak = ui.as_weak();
-        ui.on_apply_situational_clicked(move || {
-            let (variant, blocked) = {
+        ui.on_variant_selected(move |index| {
+            // Cambiar de variante no refetchea: se reconstruye desde el
+            // bundle guardado y se pinta la build elegida.
+            {
                 let mut guard = ctx.state.lock().unwrap();
-                // La variante es elección explícita: el auto-aplicar no
-                // debe sobrescribirla después con la principal.
-                if let Some(rec) = guard.recommendation.clone() {
-                    guard.auto_applied_key = Some((
-                        rec.champion_id,
-                        rec.role,
-                        rec.mode,
-                        rec.source.label_es().to_string(),
-                    ));
+                if let Some(set) = &guard.variants {
+                    if let Some(variant) = set.variants.get(index as usize) {
+                        guard.selected_variant = Some(variant.id);
+                        guard.variant_user_chose = true;
+                    }
                 }
-                (
-                    guard.situational_variant.clone(),
-                    guard.blocked_message.clone(),
-                )
-            };
-            if let Some(message) = blocked {
-                set_status(&weak, message);
-                return;
             }
-            let Some(rec) = variant else {
-                set_status(&weak, "No hay variante situacional calculada.".into());
-                return;
-            };
-            ctx.log.log(&format!(
-                "aplicar variante situacional pedido: {} {}",
-                rec.champion_name,
-                rec.mode.label_es()
-            ));
-            let weak = weak.clone();
-            let log = ctx.log.clone();
-            let _ = weak.upgrade_in_event_loop(|ui| ui.set_busy(true));
-            ctx.handle.spawn(async move {
-                let message = match LcuClient::connect() {
-                    Ok(client) => format!(
-                        "Variante situacional aplicada: {}",
-                        client.apply(&rec).await.summary_es()
-                    ),
-                    Err(e) => format!("No se pudo conectar con el cliente: {e}"),
-                };
-                log.log(&format!("variante situacional resultado: {message}"));
-                let _ = weak.upgrade_in_event_loop(move |ui| {
-                    ui.set_busy(false);
-                    ui.set_status_message(SharedString::from(message.as_str()));
-                });
-            });
+            rebuild_variants(&ctx, &weak);
         });
     }
     {

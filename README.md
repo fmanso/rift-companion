@@ -40,9 +40,10 @@ fuentes— vive plegado a un clic. Diseño y decisiones en
     OP.GG» o «· Local»), fusionado con los tuyos, que se preservan
     intactos. Si tus sets no se pueden leer, no se sobrescribe nada.
 - **Aplicación automática opcional** (desactivada por defecto): si la
-  activas, en selección ranked aplica la recomendación principal en
-  cuanto está lista, una vez por campeón+rol+modo+fuente. Nunca en fase
-  de baneos ni fuera de Rankeds, y no reaplica si tocas algo a mano.
+  activas, en selección ranked aplica la variante recomendada en
+  cuanto está lista, una vez por campeón+rol+modo+fuente+variante.
+  Nunca en fase de baneos ni fuera de Rankeds, y si aplicas a mano en
+  esa selección no sobrescribe tu elección.
 - **Selección manual** de campeón y rol para probar sin entrar en selección.
 - **Counters y sinergias**: contra quién eres débil/fuerte y con quién
   rindes mejor, con winrate y muestra; si el enemigo de tu línea está
@@ -62,12 +63,24 @@ fuentes— vive plegado a un clic. Diseño y decisiones en
   composición (reparto de daño, frontline, CC, curación y supresión
   enemigas) es una heurística desde Data Dragon y tablas explícitas, y
   se etiqueta como tal.
-- **Build situacional (v0.5)**: sobre la recomendación principal propone
-  ajustes con motivo según la composición enemiga visible —botas de
-  armadura o resistencia mágica, anti-curación, QSS/velo contra
-  supresión o CC de captura, penetración contra tanques— y los aplica
-  como variante (botas en el núcleo, resto priorizado en situacionales)
-  solo si pulsas su botón. La recomendación base no se toca.
+- **Variantes de build (v0.8)**: en Partida, selector compacto sobre la
+  build con hasta tres opciones, cada una con fuente, winrate/muestra
+  cuando existen, una línea de cuándo elegirla y qué cambia respecto a
+  la principal. **Principal**: la que manda según la regla de fuente.
+  **Contra este equipo**: la adaptación situacional (botas según daño
+  enemigo, anti-curación, QSS/velo, penetración) promovida a variante
+  completa; solo aparece con enemigos visibles y un ajuste real, y es
+  la **Recomendada** —con su motivo en una línea— cuando el draft la
+  justifica. **Mayor winrate**: la página de runas de tu colector local
+  con mejor winrate ajustado (shrinkage) y muestra suficiente (n≥50),
+  solo si difiere de la principal y la supera; de OP.GG no se construye
+  porque su respuesta no trae variantes completas con winrate y no se
+  inventan estadísticas — sin muestra local, la app lo dice en el
+  plegable de fuente. Cambiar de variante no refetchea nada; el botón
+  principal aplica la seleccionada, y la página/item set llevan la
+  variante en el nombre («RC · Warwick JG VS», «… · Contra este
+  equipo»). El contraste de fuentes sigue en su plegable, salvo cuando
+  el contraste local es en sí la variante Mayor winrate.
 - **Ventana sin marco (v0.5)**: sin la barra de ventana de Windows;
   barra de título propia integrada con estado de conexión y botones de
   minimizar/maximizar/cerrar, arrastre desde la barra, doble clic para

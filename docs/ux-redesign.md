@@ -33,6 +33,11 @@ es donde la app vive, había que buscar la build entre el ruido.
   botón **Aplicar al cliente**, casilla de auto-aplicar y enlace a OP.GG.
 - Barra fina de selección manual (campeón, rol, actualizar).
 - Columna principal — la build:
+  - Selector de variantes (v0.8) cuando hay más de una: tarjetas
+    pequeñas con título, fuente/WR/muestra e insignia «Recomendada»;
+    debajo, una línea con cuándo elegirla, el motivo de la
+    recomendación y qué cambia. La build mostrada y el botón Aplicar
+    son los de la variante seleccionada.
   - Runas en dos filas (rama principal / secundaria + estadísticas).
   - Hechizos y orden de habilidades (prioridad grande; nivel a nivel
     plegado).
@@ -41,9 +46,10 @@ es donde la app vive, había que buscar la build entre el ruido.
     invitación a configurar la clave.
   - Fuente y contraste, plegado.
 - Raíl derecho — el contexto:
-  - Asistente de draft cuando hay selección: fase, baneos sugeridos,
-    enemigos visibles, ajuste situacional con su botón de aplicar;
-    ranking de pool y composiciones plegados.
+  - Asistente de draft cuando hay selección: fase, baneos sugeridos y
+    enemigos visibles; ranking de pool y composiciones plegados. (El
+    ajuste situacional ya no vive aquí: es la variante «Contra este
+    equipo» del selector, v0.8.)
   - Débil contra / Fuerte contra (con el rival de línea destacado);
     sinergias plegadas.
 - Avisos: modo no soportado y guardarraíl como bandas claras arriba.
@@ -121,11 +127,12 @@ La build es una secuencia de compra, no una lista de objetos finales:
 | Contraste de la otra fuente | Plegable «Fuente y contraste» en Partida |
 | Runas / hechizos / habilidades | Tarjeta de build, dos filas de runas; nivel a nivel plegado |
 | Objetos | Inicio + orden de compra numerado + situacionales |
-| Aplicar / situacional / auto-aplicar | Cabecera (principal y casilla) / tarjeta Draft / también en Ajustes |
+| Aplicar / variantes / auto-aplicar | Cabecera (aplica la variante seleccionada) / selector sobre la build / casilla en cabecera y Ajustes |
 | Counters débil/fuerte, destacado de línea | Raíl derecho de Partida |
 | Sinergias | Plegable en el raíl derecho |
 | Draft: baneos, ranking, composición | Tarjeta Draft del raíl; ranking y composiciones plegados |
-| Build situacional con motivos | Tarjeta Draft, con su botón |
+| Build situacional con motivos | Variante «Contra este equipo» del selector (v0.8), recomendada con motivo cuando el draft la justifica |
+| Mayor winrate (v0.8) | Variante del selector solo con muestra local suficiente; si no, nota en «Fuente y contraste» |
 | Perfil personal | «Tú con este campeón» en Partida |
 | Sesión, gráfica LP, panel de pool, postpartida | Progreso |
 | Ajustes Riot (clave, plataforma, Riot ID) | Ajustes |

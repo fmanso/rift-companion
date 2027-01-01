@@ -319,6 +319,11 @@ pub struct Recommendation {
     /// Por qué manda esta fuente (regla de tamaño de muestra), si aplica.
     #[serde(default)]
     pub source_note: Option<String>,
+    /// Título de la variante de build (v0.8) cuando no es la principal:
+    /// «Contra este equipo» o «Mayor winrate». Viaja en el nombre de la
+    /// página/item set aplicados. `None` = principal.
+    #[serde(default)]
+    pub variant_label: Option<String>,
     pub fetched_at_unix: u64,
 }
 
@@ -679,6 +684,7 @@ mod purchase_order_tests {
             synergies: Vec::new(),
             opgg_url: None,
             source_note: None,
+            variant_label: None,
             fetched_at_unix: 0,
         }
     }

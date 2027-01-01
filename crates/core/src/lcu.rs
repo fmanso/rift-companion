@@ -28,15 +28,27 @@ fn role_abbreviation(role: Role) -> &'static str {
     }
 }
 
-/// Nombre de la página de runas gestionada según campeón y rol,
-/// recortando el campeón para no pasar de 22 caracteres.
+/// Sufijo corto de variante para el nombre de página (v0.8): la
+/// principal no lleva nada; las demás se distinguen de un vistazo.
+fn variant_suffix(rec: &Recommendation) -> &'static str {
+    match rec.variant_label.as_deref() {
+        Some(label) if label.starts_with("Contra") => " VS",
+        Some(label) if label.starts_with("Mayor") => " WR",
+        Some(_) => " *",
+        None => "",
+    }
+}
+
+/// Nombre de la página de runas gestionada según campeón, rol y
+/// variante, recortando el campeón para no pasar de 22 caracteres.
 pub fn rune_page_name(rec: &Recommendation) -> String {
     let abbreviation = role_abbreviation(rec.role);
-    let suffix = if abbreviation.is_empty() {
+    let role_suffix = if abbreviation.is_empty() {
         String::new()
     } else {
         format!(" {abbreviation}")
     };
+    let suffix = format!("{role_suffix}{}", variant_suffix(rec));
     let budget = RUNE_PAGE_NAME_MAX
         .saturating_sub(RUNE_PAGE_PREFIX.chars().count() + suffix.chars().count());
     let champion: String = rec.champion_name.chars().take(budget).collect();
@@ -53,10 +65,15 @@ pub fn source_short_label(rec: &Recommendation) -> &'static str {
     }
 }
 
-/// Título del item set gestionado según campeón, rol y fuente.
+/// Título del item set gestionado según campeón, rol, fuente y
+/// variante («· Contra este equipo» / «· Mayor winrate» si aplica).
 pub fn item_set_title(rec: &Recommendation) -> String {
+    let variant = match &rec.variant_label {
+        Some(label) => format!(" · {label}"),
+        None => String::new(),
+    };
     format!(
-        "{ITEM_SET_PREFIX}{} {} · {}",
+        "{ITEM_SET_PREFIX}{} {} · {}{variant}",
         rec.champion_name,
         rec.role.label_es(),
         source_short_label(rec)
@@ -795,6 +812,7 @@ mod tests {
             synergies: vec![],
             opgg_url: None,
             source_note: None,
+            variant_label: None,
             fetched_at_unix: 0,
         }
     }
@@ -953,6 +971,25 @@ mod tests {
         // Fuente local etiquetada en el item set.
         rec.source = RecommendationSource::Local;
         assert!(item_set_title(&rec).ends_with("· Local"));
+
+        // Variantes (v0.8): sufijo corto en la página, título completo
+        // en el item set, y el límite de 22 se sigue respetando.
+        rec.champion_name = "Warwick".into();
+        rec.role = Role::Jungle;
+        rec.source = RecommendationSource::Opgg;
+        rec.variant_label = Some("Contra este equipo".into());
+        assert_eq!(rune_page_name(&rec), "RC · Warwick JG VS");
+        assert_eq!(
+            item_set_title(&rec),
+            "Rift Companion · Warwick Jungla · OP.GG · Contra este equipo"
+        );
+        rec.variant_label = Some("Mayor winrate".into());
+        assert_eq!(rune_page_name(&rec), "RC · Warwick JG WR");
+        rec.champion_name = "Nunu y Willump".into();
+        rec.role = Role::Support;
+        let name = rune_page_name(&rec);
+        assert!(name.chars().count() <= RUNE_PAGE_NAME_MAX, "{name}");
+        assert!(name.ends_with(" SUP WR"), "{name}");
 
         // Identificación de la gestionada: nueva y legada, no las del usuario.
         assert!(is_managed_rune_page_name("RC · Warwick JG"));

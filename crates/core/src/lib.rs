@@ -23,6 +23,7 @@ pub mod secrets;
 pub mod session;
 pub mod settings;
 pub mod store;
+pub mod variants;
 
 pub use error::{CoreError, CoreResult};
 pub use model::{

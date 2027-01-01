@@ -54,6 +54,7 @@ impl Preset {
             synergies: Vec::new(),
             opgg_url: None,
             source_note: None,
+            variant_label: None,
             fetched_at_unix: now_unix(),
         };
         rec.normalize_purchase_order();

@@ -16,6 +16,13 @@ export struct IconItem {
     step: string,
 }
 
+export struct VariantItem {
+    title: string,
+    meta: string,
+    recommended: bool,
+    selected: bool,
+}
+
 export struct MatchupItem {
     icon: image,
     label: string,
@@ -178,6 +185,47 @@ component SegmentedButton inherits Rectangle {
         vertical-alignment: center;
     }
     TouchArea {
+        clicked => { root.clicked(); }
+        mouse-cursor: pointer;
+    }
+}
+
+// Tarjeta pequeña del selector de variantes de build (v0.8).
+component VariantCard inherits Rectangle {
+    in property <VariantItem> item;
+    callback clicked();
+    min-width: 0px;
+    border-radius: 11px;
+    border-width: 1px;
+    border-color: root.item.selected ? Theme.gold : Theme.border;
+    background: root.item.selected ? Theme.surface-2
+        : (touch.has-hover ? #ffffff0d : transparent);
+    VerticalLayout {
+        padding: 10px;
+        spacing: 3px;
+        alignment: start;
+        HorizontalLayout {
+            spacing: 6px;
+            alignment: start;
+            Text {
+                text: root.item.title;
+                color: root.item.selected ? Theme.gold-soft : Theme.text;
+                font-size: 13px;
+                font-weight: 800;
+                overflow: elide;
+                horizontal-stretch: 1;
+                min-width: 0px;
+            }
+            if root.item.recommended: Text {
+                text: "Recomendada";
+                color: Theme.teal;
+                font-size: 11px;
+                font-weight: 800;
+            }
+        }
+        Caption { text: root.item.meta; }
+    }
+    touch := TouchArea {
         clicked => { root.clicked(); }
         mouse-cursor: pointer;
     }
@@ -721,8 +769,9 @@ export component AppWindow inherits Window {
     in property <[string]> pick-ranking;
     in property <string> comp-ally-text: "";
     in property <string> comp-enemy-text: "";
-    in property <bool> has-situational: false;
-    in property <string> situational-text: "";
+    in property <[VariantItem]> variant-items;
+    in property <string> variant-note: "";
+    in property <string> missing-winrate-note: "";
 
     in property <[string]> champion-names;
     in property <[string]> role-names;
@@ -759,7 +808,7 @@ export component AppWindow inherits Window {
     callback toggle-contrast-clicked();
     callback open-settings-clicked();
     callback auto-apply-changed(bool);
-    callback apply-situational-clicked();
+    callback variant-selected(int);
     callback session-mode-selected(string);
     callback save-guardrail-clicked();
 
@@ -1048,6 +1097,20 @@ export component AppWindow inherits Window {
                                     spacing: 14px;
                                     alignment: start;
                                     Card {
+                                        if root.variant-items.length > 1: VerticalLayout {
+                                            spacing: 8px;
+                                            Label { text: "VARIANTES DE BUILD"; }
+                                            HorizontalLayout {
+                                                spacing: 8px;
+                                                for item[index] in root.variant-items: VariantCard {
+                                                    item: item;
+                                                    horizontal-stretch: 1;
+                                                    clicked => { root.variant-selected(index); }
+                                                }
+                                            }
+                                            if root.variant-note != "": Caption { text: root.variant-note; }
+                                        }
+                                        if root.variant-items.length > 1: Divider { }
                                         if root.rune-items.length == 0: EmptyState {
                                             title: root.client-connected
                                                 ? "Esperando tu pick"
@@ -1102,6 +1165,7 @@ export component AppWindow inherits Window {
                                             title: "FUENTE Y CONTRASTE";
                                             expanded <=> root.show-source-detail;
                                             Muted { text: root.source-note; }
+                                            if root.missing-winrate-note != "": Caption { text: root.missing-winrate-note; }
                                             if root.has-contrast: Body { text: root.contrast-text; }
                                             if root.has-contrast: SecondaryButton {
                                                 label: root.contrast-button-label;
@@ -1145,17 +1209,6 @@ export component AppWindow inherits Window {
                                             Divider { }
                                             Caption { text: "Tu equipo: " + root.comp-ally-text; }
                                             Caption { text: "Rival: " + root.comp-enemy-text; }
-                                        }
-                                        if root.has-situational: Divider { }
-                                        if root.has-situational: VerticalLayout {
-                                            spacing: 8px;
-                                            Label { text: "AJUSTE SITUACIONAL"; }
-                                            Muted { text: root.situational-text; }
-                                            SecondaryButton {
-                                                label: "Aplicar variante situacional";
-                                                enabled: root.can-apply && !root.busy && !root.unsupported-mode;
-                                                clicked => { root.apply-situational-clicked(); }
-                                            }
                                         }
                                     }
 

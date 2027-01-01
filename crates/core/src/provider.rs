@@ -19,6 +19,10 @@ pub const LOCAL_MAIN_MIN_SAMPLE: u64 = 500;
 pub struct RecommendationBundle {
     pub main: Recommendation,
     pub contrast: Option<Recommendation>,
+    /// Alternativa local de mayor winrate (v0.8), si el colector tiene
+    /// una página con muestra suficiente. La cualificación final
+    /// (distinta y mejor que la principal) la decide `variants`.
+    pub winrate_alternative: Option<Recommendation>,
     /// Por qué manda la principal (regla de tamaño de muestra).
     pub decision_note: String,
 }
@@ -54,6 +58,7 @@ pub fn choose_bundle(
                 Some(RecommendationBundle {
                     main: with_note(local, &note),
                     contrast: Some(opgg),
+                    winrate_alternative: None,
                     decision_note: note,
                 })
             } else {
@@ -64,6 +69,7 @@ pub fn choose_bundle(
                 Some(RecommendationBundle {
                     main: with_note(opgg, &note),
                     contrast: Some(local),
+                    winrate_alternative: None,
                     decision_note: note,
                 })
             }
@@ -76,12 +82,14 @@ pub fn choose_bundle(
             Some(RecommendationBundle {
                 main: with_note(local, &note),
                 contrast: None,
+                winrate_alternative: None,
                 decision_note: note,
             })
         }
         (None, Some(opgg)) => Some(RecommendationBundle {
             main: opgg,
             contrast: None,
+            winrate_alternative: None,
             decision_note: "Sin muestra local todavía: manda OP.GG. Pon en marcha el \
                             colector para construir tu propia muestra."
                 .to_string(),
@@ -152,6 +160,34 @@ impl CompositeProvider {
         Some(rec)
     }
 
+    /// Alternativa local de mayor winrate desde los agregados, si hay
+    /// almacén y una página con muestra suficiente en este parche.
+    fn local_winrate_alternative(
+        &self,
+        champion: &ChampionRef,
+        role: Role,
+        mode: RankedMode,
+    ) -> Option<Recommendation> {
+        let store = self.store.as_ref()?;
+        let patch = patch_of_version(&self.dd.version)?;
+        let aggregate = store.aggregate(champion.id, role, mode, &patch);
+        let dd = self.dd.clone();
+        let rec = aggregate.winrate_alternative(
+            champion.id,
+            &champion.name,
+            role,
+            mode,
+            &patch,
+            move |id| {
+                dd.champion(id)
+                    .map(|c| c.name.clone())
+                    .unwrap_or_else(|| format!("Campeón {id}"))
+            },
+        )?;
+        self.dd.validate(&rec).ok()?;
+        Some(rec)
+    }
+
     /// Bundle sin red: solo colector local y caché fresca de OP.GG.
     /// Para el asistente de draft, que no debe machacar OP.GG pidiendo
     /// cada campeón de la pool en cada selección.
@@ -166,7 +202,9 @@ impl CompositeProvider {
             .cache
             .get_fresh(champion.id, role, mode)
             .filter(|rec| self.dd.validate(rec).is_ok());
-        choose_bundle(local, opgg)
+        let mut bundle = choose_bundle(local, opgg)?;
+        bundle.winrate_alternative = self.local_winrate_alternative(champion, role, mode);
+        Some(bundle)
     }
 
     /// Matchups locales de un campeón (n≥30) como evidencia de draft.
@@ -260,8 +298,10 @@ impl RecommendationProvider for CompositeProvider {
                 None
             }
         };
-        choose_bundle(local, opgg)
-            .ok_or_else(|| CoreError::msg(format!("sin recomendación para {}", champion.name)))
+        let mut bundle = choose_bundle(local, opgg)
+            .ok_or_else(|| CoreError::msg(format!("sin recomendación para {}", champion.name)))?;
+        bundle.winrate_alternative = self.local_winrate_alternative(champion, role, mode);
+        Ok(bundle)
     }
 }
 
@@ -296,6 +336,7 @@ mod tests {
             synergies: vec![],
             opgg_url: None,
             source_note: None,
+            variant_label: None,
             fetched_at_unix: 0,
         }
     }
