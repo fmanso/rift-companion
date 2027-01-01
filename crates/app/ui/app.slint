@@ -758,6 +758,16 @@ export component AppWindow inherits Window {
     in property <string> lp-graph-min-label: "";
     in property <string> pool-panel-note: "";
     in property <[string]> pool-panel-lines;
+    in property <string> meta-role-label: "Jungla";
+    in property <string> meta-note: "";
+    in property <[string]> meta-lines;
+    in property <[string]> meta-changes;
+    in property <string> pro-note: "";
+    in property <[string]> pro-lines;
+    in-out property <string> fandom-username: "";
+    in-out property <string> fandom-password-input: "";
+    in property <bool> has-fandom-password: false;
+    in property <string> leaguepedia-status: "";
     in-out property <string> guardrail-loss-input: "0";
     in-out property <string> guardrail-games-input: "0";
 
@@ -811,6 +821,11 @@ export component AppWindow inherits Window {
     callback variant-selected(int);
     callback session-mode-selected(string);
     callback save-guardrail-clicked();
+    callback meta-role-selected(string);
+    callback save-fandom-clicked();
+    callback test-fandom-clicked();
+    callback delete-fandom-clicked();
+    callback open-leaguepedia-help-clicked();
 
     // «Configurar clave» y los avisos del colector piden abrir ajustes:
     // en el rediseño eso es ir a la pestaña Ajustes.
@@ -1349,6 +1364,55 @@ export component AppWindow inherits Window {
                                     }
                                 }
                             }
+
+                            HorizontalLayout {
+                                spacing: 14px;
+                                alignment: start;
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    spacing: 14px;
+                                    Card {
+                                        SectionTitle { text: "Meta · " + root.meta-role-label; }
+                                        HorizontalLayout {
+                                            spacing: 4px;
+                                            for label in ["Superior", "Jungla", "Central", "Inferior", "Apoyo"]: SegmentedButton {
+                                                horizontal-stretch: 1;
+                                                label: label;
+                                                active: root.meta-role-label == label;
+                                                clicked => { root.meta-role-selected(label); }
+                                            }
+                                        }
+                                        for change in root.meta-changes: Body {
+                                            text: change;
+                                            color: Theme.warning;
+                                            font-weight: 700;
+                                        }
+                                        if root.meta-lines.length == 0: EmptyState {
+                                            title: "Sin tier list todavía";
+                                            body: "Se descarga de OP.GG y se guarda 24 h.";
+                                        }
+                                        for line in root.meta-lines: Muted { text: line; }
+                                        if root.meta-note != "": Caption { text: root.meta-note; }
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    spacing: 14px;
+                                    Card {
+                                        SectionTitle { text: "Pro · tu pool"; }
+                                        if root.pro-lines.length == 0: EmptyState {
+                                            title: "Sin datos pro todavía";
+                                            body: "Competición profesional de tus campeones, desde Leaguepedia.";
+                                        }
+                                        for line in root.pro-lines: Muted { text: line; }
+                                        if root.pro-note != "": Caption { text: root.pro-note; }
+                                    }
+                                }
+                            }
                         }
                     }
 
@@ -1535,6 +1599,51 @@ export component AppWindow inherits Window {
                                     }
 
                                     Card {
+                                        SectionTitle { text: "Leaguepedia (pro)"; }
+                                        Caption {
+                                            text: root.has-fandom-password
+                                                ? "Bot password guardada en el almacén de credenciales. Datos pro con caché de 3 días."
+                                                : "Sin cuenta: modo anónimo con caché de 7 días. Fandom limita las consultas anónimas; con cuenta gratuita y bot password va mejor.";
+                                        }
+                                        Label { text: "USUARIO DE FANDOM"; }
+                                        LineEdit {
+                                            min-width: 0px;
+                                            placeholder-text: "TuUsuario";
+                                            text <=> root.fandom-username;
+                                        }
+                                        Label { text: "BOT PASSWORD"; }
+                                        LineEdit {
+                                            min-width: 0px;
+                                            placeholder-text: "Bot password (no tu contraseña normal)";
+                                            input-type: password;
+                                            text <=> root.fandom-password-input;
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            SecondaryButton {
+                                                horizontal-stretch: 1;
+                                                label: "Guardar";
+                                                clicked => { root.save-fandom-clicked(); }
+                                            }
+                                            SecondaryButton {
+                                                horizontal-stretch: 1;
+                                                label: "Probar conexión";
+                                                clicked => { root.test-fandom-clicked(); }
+                                            }
+                                        }
+                                        if root.has-fandom-password: SecondaryButton {
+                                            label: "Borrar bot password guardada";
+                                            danger: true;
+                                            clicked => { root.delete-fandom-clicked(); }
+                                        }
+                                        SecondaryButton {
+                                            label: "Crear cuenta y bot password";
+                                            clicked => { root.open-leaguepedia-help-clicked(); }
+                                        }
+                                        if root.leaguepedia-status != "": Caption { text: root.leaguepedia-status; }
+                                    }
+
+                                    Card {
                                         SectionTitle { text: "Acerca de"; }
                                         Caption {
                                             text: "Código abierto (MIT). Sin overlay, sin lectura de memoria y sin telemetría.";
@@ -1590,6 +1699,9 @@ export component AppWindow inherits Window {
             }
             Muted {
                 text: "Estadísticas y builds: OP.GG (https://op.gg), consultadas con caché local. Iconos y datos estáticos: Data Dragon de Riot Games.";
+            }
+            Muted {
+                text: "Datos de competición profesional: Leaguepedia (https://lol.fandom.com), contenido CC BY-SA, con caché local y consultas espaciadas.";
             }
             Muted {
                 text: "Con tu clave personal, la capa personal y el colector usan la API oficial de Riot. La clave se guarda en el almacén de credenciales del sistema y los agregados del colector en una base de datos local; nada de eso sale de tu equipo.";

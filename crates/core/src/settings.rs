@@ -49,6 +49,10 @@ pub struct AppSettings {
     /// Guardarraíl: avisar tras Y partidas ranked hoy. 0 = apagado.
     #[serde(default)]
     pub guardrail_games_today: u32,
+    /// Usuario de Fandom para Leaguepedia (la bot password va al
+    /// almacén de credenciales, nunca aquí). Vacío = modo anónimo.
+    #[serde(default)]
+    pub fandom_username: String,
 }
 
 fn default_platform() -> String {
@@ -77,6 +81,7 @@ impl Default for AppSettings {
             auto_apply: false,
             guardrail_loss_streak: 0,
             guardrail_games_today: 0,
+            fandom_username: String::new(),
         }
     }
 }

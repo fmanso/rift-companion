@@ -8,7 +8,7 @@ habilidades, y la aplica al cliente con un clic.
 Sin overlay dentro de la partida, sin lectura de memoria del juego y sin
 telemetría. Es una app personal de código abierto (MIT).
 
-## Qué hace (v0.6)
+## Qué hace
 
 La interfaz se organiza en tres secciones: **Partida** (selección en vivo:
 build de un vistazo, orden de compra numerado y un botón, Aplicar),
@@ -64,7 +64,7 @@ fuentes— vive plegado a un clic. Diseño y decisiones en
   enemigas) es una heurística desde Data Dragon y tablas explícitas, y
   se etiqueta como tal.
 - **Variantes de build (v0.8)**: en Partida, selector compacto sobre la
-  build con hasta tres opciones, cada una con fuente, winrate/muestra
+  build con hasta cuatro opciones, cada una con fuente, winrate/muestra
   cuando existen, una línea de cuándo elegirla y qué cambia respecto a
   la principal. **Principal**: la que manda según la regla de fuente.
   **Contra este equipo**: la adaptación situacional (botas según daño
@@ -81,6 +81,23 @@ fuentes— vive plegado a un clic. Diseño y decisiones en
   variante en el nombre («RC · Warwick JG VS», «… · Contra este
   equipo»). El contraste de fuentes sigue en su plegable, salvo cuando
   el contraste local es en sí la variante Mayor winrate.
+- **Meta y pro (v0.9)**: en Progreso, tarjeta **Meta** con la tier list
+  de OP.GG por carril (tier, ranking, winrate y pickrate; tu pool
+  destacada con ★), con caché de 24 h y selector de rol. Al cambiar de
+  parche, si un campeón de tu pool sube/baja de tier o mueve su winrate
+  ≥1,5 puntos, sale una línea de aviso por campeón, solo en ese cambio.
+  Tarjeta **Pro · tu pool** con partidas, winrate, runa clave, parche y
+  objetos más usados en competición profesional desde
+  [Leaguepedia](https://lol.fandom.com) (datos CC BY-SA, atribución en
+  la interfaz), con consultas espaciadas y caché en disco de días. Y en
+  el selector de variantes, **Pro**: build profesional completa (runas,
+  hechizos y objetos más frecuentes) solo si hay al menos 3 partidas
+  pro recientes (≤120 días) del campeón y rol; nunca es la recomendada
+  automática y la página se nombra «RC · Warwick JG PRO». Sin cuenta de
+  Fandom se consulta en anónimo (caché 7 días); con cuenta gratuita y
+  *bot password* —guardada en el almacén de credenciales, nunca en
+  archivos— la caché es de 3 días y Fandom limita menos. Se configura
+  en Ajustes → Leaguepedia (pro), con botón para crear la bot password.
 - **Ventana sin marco (v0.5)**: sin la barra de ventana de Windows;
   barra de título propia integrada con estado de conexión y botones de
   minimizar/maximizar/cerrar, arrastre desde la barra, doble clic para
@@ -214,13 +231,17 @@ de Data Dragon.
 
 - Sin telemetría ni cuentas. La app solo habla con estos destinos: tu
   cliente de League en `127.0.0.1`, el MCP de OP.GG para pedir la
-  recomendación, Data Dragon para iconos y datos estáticos y, solo si
-  configuras tu clave, la API oficial de Riot (`*.api.riotgames.com`).
+  recomendación y la tier list, Data Dragon para iconos y datos
+  estáticos, Leaguepedia (`lol.fandom.com`) para datos pro con caché de
+  días y, solo si configuras tu clave, la API oficial de Riot
+  (`*.api.riotgames.com`).
 - La contraseña del `lockfile` se usa en memoria contra loopback y nunca se
   guarda ni se envía fuera.
-- Ninguna clave va en el repositorio ni en archivos de la app: tu clave de
-  Riot vive en el almacén de credenciales del sistema y solo viaja en la
-  cabecera `X-Riot-Token` hacia Riot. Los agregados del colector quedan en
+- Ninguna credencial va en el repositorio ni en archivos de la app: tu
+  clave de Riot vive en el almacén de credenciales del sistema y solo
+  viaja en la cabecera `X-Riot-Token` hacia Riot; la bot password de
+  Fandom, si la configuras, vive en el mismo almacén y solo viaja en el
+  login contra `lol.fandom.com`. Los agregados del colector quedan en
   una base de datos SQLite local, sin nombres ni PUUIDs de otros jugadores.
 - En Solo/Dúo, los aliados fuera de tu grupo llegan anonimizados por el
   propio cliente y la app no intenta identificarlos.
@@ -232,7 +253,8 @@ Workspace de Cargo con dos crates:
 - `crates/core` (`rift-core`): lógica testeable sin interfaz — LCU, Data
   Dragon, cliente MCP de OP.GG con mapeador tolerante, cliente de la API
   oficial de Riot con limitador de ritmo, colector local con almacén
-  SQLite, sesión/LP/panel personal, caché, presets y ajustes. La recomendación es un tipo normalizado
+  SQLite, sesión/LP/panel personal, meta de OP.GG, cliente Cargo de
+  Leaguepedia, caché, presets y ajustes. La recomendación es un tipo normalizado
   detrás del trait `RecommendationProvider`; el proveedor compuesto aplica
   la regla de fuente (local ≥ 500 manda, si no OP.GG) y devuelve la otra
   como contraste etiquetado.
@@ -250,10 +272,13 @@ Workspace de Cargo con dos crates:
   royalty-free para aplicaciones de escritorio.
 - Estadísticas y builds: [OP.GG](https://op.gg), consultadas mediante su
   servidor MCP con caché local y atribución en la interfaz.
+- Datos de competición profesional: [Leaguepedia](https://lol.fandom.com),
+  contenido bajo licencia CC BY-SA, consultado vía su API Cargo con
+  caché local, consultas espaciadas y atribución en la interfaz.
 - Iconos y datos estáticos: Data Dragon de Riot Games. La capa personal y
   el colector usan la API oficial de Riot con tu propia clave.
 
-Rift Companion no está afiliada ni respaldada por Riot Games ni por OP.GG.
+Rift Companion no está afiliada ni respaldada por Riot Games, OP.GG ni Leaguepedia/Fandom.
 League of Legends es una marca de Riot Games, Inc. La API local del cliente
 (LCU) no tiene soporte oficial garantizado y puede cambiar sin aviso.
 

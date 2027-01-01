@@ -59,6 +59,10 @@ es donde la app vive, había que buscar la build entre el ruido.
 - Sesión de hoy (W-L, racha, LP neto, últimas partidas) y última
   partida.
 - Gráfica de LP de 30 días y panel de tu pool.
+- Meta (v0.9): tier list OP.GG por rol con selector, pool destacada
+  con ★ y aviso de cambios de parche solo al cambiar de parche.
+- Pro · tu pool (v0.9): resumen profesional por campeón de la pool
+  con atribución Leaguepedia (CC BY-SA).
 
 ### Ajustes
 - Clave de Riot (guardar, probar, borrar), plataforma y Riot ID de
@@ -66,6 +70,9 @@ es donde la app vive, había que buscar la build entre el ruido.
 - Preferencias: auto-aplicar y guardarraíl.
 - Colector local: pool editable, propuesta desde maestría, bracket,
   modo, iniciar/detener y progreso.
+- Leaguepedia (pro) (v0.9): usuario Fandom + bot password en el
+  almacén del sistema, probar/borrar y enlace a crear la bot password;
+  sin cuenta, modo anónimo explicado en una línea.
 - Acerca de y atribuciones.
 
 La barra de título propia muestra icono, nombre, cola detectada y fase
@@ -133,6 +140,8 @@ La build es una secuencia de compra, no una lista de objetos finales:
 | Draft: baneos, ranking, composición | Tarjeta Draft del raíl; ranking y composiciones plegados |
 | Build situacional con motivos | Variante «Contra este equipo» del selector (v0.8), recomendada con motivo cuando el draft la justifica |
 | Mayor winrate (v0.8) | Variante del selector solo con muestra local suficiente; si no, nota en «Fuente y contraste» |
+| Meta / tier list (v0.9) | Tarjeta Meta en Progreso, pool con ★, aviso solo al cambiar de parche |
+| Pro (v0.9) | Tarjeta «Pro · tu pool» en Progreso + variante Pro del selector solo con build reciente y completa; credenciales en Ajustes |
 | Perfil personal | «Tú con este campeón» en Partida |
 | Sesión, gráfica LP, panel de pool, postpartida | Progreso |
 | Ajustes Riot (clave, plataforma, Riot ID) | Ajustes |

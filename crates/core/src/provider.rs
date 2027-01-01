@@ -1,6 +1,7 @@
 use crate::cache::RecommendationCache;
 use crate::datadragon::DataDragon;
 use crate::error::{CoreError, CoreResult};
+use crate::meta::{patch_change_lines, LaneMeta, MetaCache};
 use crate::model::{patch_of_version, ChampionRef, RankedMode, Recommendation, Role};
 use crate::opgg::OpggClient;
 use crate::preset::{find_preset, Preset};
@@ -109,6 +110,7 @@ pub struct CompositeProvider {
     presets: Vec<Preset>,
     dd: Arc<DataDragon>,
     store: Option<Arc<Store>>,
+    meta_cache: Option<MetaCache>,
 }
 
 impl CompositeProvider {
@@ -123,12 +125,56 @@ impl CompositeProvider {
             presets,
             dd,
             store: None,
+            meta_cache: None,
         })
     }
 
     pub fn with_store(mut self, store: Arc<Store>) -> Self {
         self.store = Some(store);
         self
+    }
+
+    pub fn with_meta_cache(mut self, meta_cache: MetaCache) -> Self {
+        self.meta_cache = Some(meta_cache);
+        self
+    }
+
+    /// Tier list de un carril (v0.9) con caché de 24 h. Al refrescar
+    /// con parche nuevo se calculan los cambios de la pool y se
+    /// guardan con la instantánea; si OP.GG falla, se sirve la caché
+    /// aunque haya caducado, etiquetada por su fecha en la UI.
+    pub async fn lane_meta(&self, role: Role, pool_champion_ids: &[i64]) -> CoreResult<LaneMeta> {
+        let cached = self.meta_cache.as_ref().and_then(|cache| cache.load(role));
+        if let Some(meta) = &cached {
+            if meta.is_fresh(crate::model::now_unix()) {
+                return Ok(meta.clone());
+            }
+        }
+        let live = {
+            let mut client = self.opgg.lock().await;
+            client.lane_meta(role, &self.dd).await
+        };
+        match live {
+            Ok(mut meta) => {
+                if let Some(previous) = &cached {
+                    let changes = patch_change_lines(previous, &meta, pool_champion_ids);
+                    if !changes.is_empty() {
+                        meta.patch_changes = changes;
+                    } else if previous.patch == meta.patch {
+                        // Mismo parche: conserva el aviso del cambio anterior.
+                        meta.patch_changes = previous.patch_changes.clone();
+                    }
+                }
+                if let Some(cache) = &self.meta_cache {
+                    let _ = cache.save(&meta);
+                }
+                Ok(meta)
+            }
+            Err(error) => match cached {
+                Some(meta) => Ok(meta),
+                None => Err(error),
+            },
+        }
     }
 
     /// Recomendación local desde los agregados del colector, si hay

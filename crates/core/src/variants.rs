@@ -7,6 +7,8 @@
 //! - **Contra este equipo**: la adaptación situacional promovida a
 //!   variante completa. Solo con picks enemigos visibles y al menos
 //!   un ajuste real; nunca una copia de la principal.
+//! - **Pro** (v0.9): build de competición profesional desde
+//!   Leaguepedia, solo con muestra reciente y build completa.
 //! - **Mayor winrate**: alternativa real con mejor winrate ajustado
 //!   (shrinkage) y muestra suficiente, desde el colector local. De
 //!   OP.GG no se construye: su payload trae la build principal y
@@ -28,6 +30,7 @@ pub enum VariantId {
     Principal,
     VersusTeam,
     BestWinRate,
+    Pro,
 }
 
 impl VariantId {
@@ -36,6 +39,7 @@ impl VariantId {
             Self::Principal => "Principal",
             Self::VersusTeam => "Contra este equipo",
             Self::BestWinRate => "Mayor winrate",
+            Self::Pro => "Pro",
         }
     }
 
@@ -46,6 +50,7 @@ impl VariantId {
             Self::Principal => None,
             Self::VersusTeam => Some("Contra este equipo"),
             Self::BestWinRate => Some("Mayor winrate"),
+            Self::Pro => Some("Pro"),
         }
     }
 }
@@ -166,6 +171,7 @@ pub fn build_variants(
     bundle: &RecommendationBundle,
     own_profile: Option<&ChampionProfile>,
     enemy: &TeamComposition,
+    pro: Option<&Recommendation>,
     champion_name_of: impl Fn(i64) -> String,
     item_name_of: impl Fn(i64) -> String,
     is_item: impl Fn(i64) -> bool,
@@ -268,6 +274,27 @@ pub fn build_variants(
                 .to_string(),
         ),
     };
+
+    // Pro: solo si Leaguepedia dio una build completa y reciente
+    // (la cualificación vive en leaguepedia::build_pro_recommendation)
+    // y difiere de la principal. Nunca es la recomendada automática:
+    // el draft manda (Contra este equipo) o la Principal.
+    if let Some(pro) = pro {
+        if build_differs(main, pro) {
+            let mut rec = pro.clone();
+            rec.variant_label = VariantId::Pro.label().map(str::to_string);
+            let changes = describe_changes(main, &rec, &item_name_of);
+            variants.push(BuildVariant {
+                id: VariantId::Pro,
+                title: VariantId::Pro.title_es(),
+                when_es: "Lo que se juega en competición profesional".to_string(),
+                recommended: false,
+                recommend_reason: None,
+                changes,
+                recommendation: rec,
+            });
+        }
+    }
 
     VariantSet {
         variants,
@@ -387,6 +414,7 @@ mod tests {
             bundle,
             Some(&own),
             enemy,
+            None,
             |id| format!("C{id}"),
             |id| format!("Objeto {id}"),
             |_| true,
@@ -506,6 +534,44 @@ mod tests {
         bundle.contrast = Some(contrast);
         let set = build(&bundle, &TeamComposition::default());
         assert!(set.get(VariantId::BestWinRate).is_some());
+    }
+
+    #[test]
+    fn pro_variant_only_when_different_and_never_auto_recommended() {
+        let bundle = bundle(rec(RecommendationSource::Opgg, 0.51, 100_000));
+        let own = profile(&["Fighter", "Tank"], 7, 3, 6);
+        let mut pro = rec(crate::model::RecommendationSource::Pro, 0.75, 4);
+        pro.core_item_ids = vec![6631, 3153, 3065];
+        pro.purchase_order_ids = vec![6631, 3111, 3153, 3065];
+        let set = build_variants(
+            &bundle,
+            Some(&own),
+            &TeamComposition::default(),
+            Some(&pro),
+            |id| format!("C{id}"),
+            |id| format!("Objeto {id}"),
+            |_| true,
+        );
+        let pro_variant = set.get(VariantId::Pro).expect("variante Pro");
+        assert!(!pro_variant.recommended);
+        assert_eq!(set.recommended().id, VariantId::Principal);
+        assert_eq!(
+            pro_variant.recommendation.variant_label.as_deref(),
+            Some("Pro")
+        );
+
+        // Idéntica a la principal: no es una opción distinta.
+        let same = rec(crate::model::RecommendationSource::Pro, 0.75, 4);
+        let set = build_variants(
+            &bundle,
+            Some(&own),
+            &TeamComposition::default(),
+            Some(&same),
+            |id| format!("C{id}"),
+            |id| format!("Objeto {id}"),
+            |_| true,
+        );
+        assert!(set.get(VariantId::Pro).is_none());
     }
 
     #[test]

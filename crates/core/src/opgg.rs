@@ -1,8 +1,9 @@
 use crate::datadragon::{DataDragon, DEFAULT_SHARDS};
 use crate::error::{CoreError, CoreResult};
+use crate::meta::{parse_lane_meta, LaneMeta};
 use crate::model::{
-    normalize_name, now_unix, ChampionRef, CounterEntry, RankedMode, Recommendation,
-    RecommendationSource, Role, SynergyEntry,
+    normalize_name, now_unix, patch_of_version, ChampionRef, CounterEntry, RankedMode,
+    Recommendation, RecommendationSource, Role, SynergyEntry,
 };
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -17,7 +18,7 @@ pub struct OpggClient {
     session_id: Option<String>,
     next_id: u64,
     initialized: bool,
-    tool_schema: Option<Value>,
+    tool_schemas: std::collections::HashMap<String, Value>,
 }
 
 impl OpggClient {
@@ -26,13 +27,13 @@ impl OpggClient {
             http: reqwest::Client::builder()
                 .pool_max_idle_per_host(0)
                 .timeout(Duration::from_secs(20))
-                .user_agent("rift-companion/0.2 (personal use)")
+                .user_agent("rift-companion/0.9 (personal use)")
                 .build()?,
             endpoint: OPGG_MCP_ENDPOINT.to_string(),
             session_id: None,
             next_id: 1,
             initialized: false,
-            tool_schema: None,
+            tool_schemas: Default::default(),
         })
     }
 
@@ -107,7 +108,7 @@ impl OpggClient {
             json!({
                 "protocolVersion": "2025-03-26",
                 "capabilities": {},
-                "clientInfo": {"name": "rift-companion", "version": "0.2.0"}
+                "clientInfo": {"name": "rift-companion", "version": "0.9.0"}
             }),
         )
         .await?;
@@ -116,22 +117,70 @@ impl OpggClient {
         Ok(())
     }
 
-    /// Inspecciona tools/list para conocer los enums reales de la herramienta.
-    async fn champion_tool_schema(&mut self) -> Option<Value> {
-        if self.tool_schema.is_none() {
+    /// Inspecciona tools/list para conocer las herramientas reales y
+    /// sus enums. Si el servidor cambia o una herramienta desaparece,
+    /// se degrada con gracia: el llamante decide el mensaje.
+    async fn tool_schema(&mut self, name: &str) -> Option<Value> {
+        if self.tool_schemas.is_empty() {
             if let Ok(result) = self.rpc("tools/list", json!({})).await {
                 if let Some(tools) = result.get("tools").and_then(Value::as_array) {
-                    self.tool_schema = tools
-                        .iter()
-                        .find(|t| {
-                            t.get("name").and_then(Value::as_str)
-                                == Some("lol_get_champion_analysis")
-                        })
-                        .and_then(|t| t.get("inputSchema").cloned());
+                    for tool in tools {
+                        if let (Some(tool_name), Some(schema)) = (
+                            tool.get("name").and_then(Value::as_str),
+                            tool.get("inputSchema"),
+                        ) {
+                            self.tool_schemas
+                                .insert(tool_name.to_string(), schema.clone());
+                        }
+                    }
                 }
             }
         }
-        self.tool_schema.clone()
+        self.tool_schemas.get(name).cloned()
+    }
+
+    async fn champion_tool_schema(&mut self) -> Option<Value> {
+        self.tool_schema("lol_get_champion_analysis").await
+    }
+
+    /// Tier list de un carril (v0.9) vía `lol_list_lane_meta_champions`.
+    /// Descubrimiento defensivo: si la herramienta no está en
+    /// tools/list, error claro y la app sigue sin meta.
+    pub async fn lane_meta(&mut self, role: Role, dd: &DataDragon) -> CoreResult<LaneMeta> {
+        self.ensure_initialized().await?;
+        let schema = self.tool_schema("lol_list_lane_meta_champions").await;
+        if schema.is_none() && !self.tool_schemas.is_empty() {
+            return Err(CoreError::msg(
+                "OP.GG MCP ya no ofrece la tier list de carril                  (lol_list_lane_meta_champions no está en tools/list)",
+            ));
+        }
+        let position = pick_enum(&schema, "position", role.opgg_candidates());
+        let lang = pick_enum(&schema, "lang", &["en_US", "en", "es_ES", "es"]);
+        let result = self
+            .rpc(
+                "tools/call",
+                json!({
+                    "name": "lol_list_lane_meta_champions",
+                    "arguments": {
+                        "position": position,
+                        "lang": lang,
+                        "desired_output_fields": ["data"],
+                        "client_app": "Rift Companion 0.9",
+                        "user_intent": "Show lane meta tiers for the user champion pool"
+                    }
+                }),
+            )
+            .await?;
+        if result.get("isError").and_then(Value::as_bool) == Some(true) {
+            return Err(CoreError::msg(format!(
+                "OP.GG MCP devolvió un error en la tier list: {}",
+                extract_text(&result).unwrap_or_default()
+            )));
+        }
+        let payload = extract_tool_payload(&result);
+        parse_lane_meta(&payload, role, patch_of_version(&dd.version), dd).ok_or_else(|| {
+            CoreError::msg("OP.GG: tier list sin campeones reconocibles en la respuesta")
+        })
     }
 
     pub async fn champion_analysis(
@@ -159,7 +208,7 @@ impl OpggClient {
                         "game_mode": game_mode,
                         "lang": lang,
                         "desired_output_fields": ["data"],
-                        "client_app": "Rift Companion 0.2",
+                        "client_app": "Rift Companion 0.9",
                         "user_intent": "Show the recommended build for the champion and role selected in champion select"
                     }
                 }),

@@ -234,6 +234,8 @@ pub enum RecommendationSource {
     Preset,
     /// Agregados propios del colector local (API oficial de Riot).
     Local,
+    /// Competición profesional vía Leaguepedia (CC BY-SA).
+    Pro,
 }
 
 impl RecommendationSource {
@@ -244,6 +246,7 @@ impl RecommendationSource {
             Self::StaleCache => "Datos: OP.GG (caché caducada)",
             Self::Preset => "Preset local",
             Self::Local => "Datos: local (tu colector)",
+            Self::Pro => "Datos: Leaguepedia (CC BY-SA)",
         }
     }
 

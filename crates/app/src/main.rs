@@ -8,6 +8,11 @@ use rift_core::draft::{
     analyze_composition, rank_pool_picks, suggest_bans, MatchupEvidence, PoolChampionData,
 };
 use rift_core::lcu::LcuClient;
+use rift_core::leaguepedia::{
+    aggregate_pro_stats, build_pro_recommendation, LeaguepediaClient, ProCache, ProChampionStats,
+    LEAGUEPEDIA_ATTRIBUTION,
+};
+use rift_core::meta::LaneMeta;
 use rift_core::model::{
     patch_of_version, ranked_gate, ChampSelectState, ChampionRef, DraftPhase, QueueInfo,
     RankedGate, RankedMode, Recommendation, Role,
@@ -18,7 +23,10 @@ use rift_core::riot::{
     is_apex_tier, riot_client_if_configured, tier_label_es, ChampionMastery, LeagueEntry, Platform,
     RiotAccount, RiotClient, DIVISIONS, PLATFORMS, TIERS,
 };
-use rift_core::secrets::{delete_riot_api_key, load_riot_api_key, store_riot_api_key};
+use rift_core::secrets::{
+    delete_fandom_bot_password, delete_riot_api_key, load_fandom_bot_password, load_riot_api_key,
+    store_fandom_bot_password, store_riot_api_key,
+};
 use rift_core::session::{
     day_stats, evaluate_guardrails, lp_series, net_lp_today, pool_panel, LeagueSnapshot,
     NetLpReference, PersonalMatch,
@@ -127,6 +135,19 @@ struct AppState {
     /// Combinación aplicada a mano en esta selección: el automático
     /// no sobrescribe la elección del usuario.
     manual_applied_key: Option<ApplyKey>,
+    /// Meta (v0.9): rol mostrado y tier list descargada/cacheada.
+    meta_role: Role,
+    meta: Option<LaneMeta>,
+    meta_loading: bool,
+    meta_error: Option<String>,
+    /// Pro (v0.9): resumen por campeón de la pool y variante Pro de la
+    /// recomendación actual, si Leaguepedia la sostiene.
+    pro_stats: Vec<ProChampionStats>,
+    pro_loading: bool,
+    pro_status: String,
+    pro_rec: Option<Recommendation>,
+    pro_fetch_key: Option<(i64, Role)>,
+    has_fandom_password: bool,
 }
 
 /// Máximo de peticiones nuevas a OP.GG por selección para el draft.
@@ -645,6 +666,8 @@ fn variant_meta(rec: &Recommendation) -> String {
         "Local"
     } else if matches!(rec.source, rift_core::model::RecommendationSource::Preset) {
         "Preset"
+    } else if matches!(rec.source, rift_core::model::RecommendationSource::Pro) {
+        "Leaguepedia"
     } else {
         "OP.GG"
     };
@@ -684,14 +707,18 @@ fn rebuild_variants(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
             guard.selected_variant,
             guard.variant_user_chose,
             guard.enemy_lane_champion_id,
+            guard.pro_rec.clone(),
         )
     };
-    let (bundle, dd, enemy_ids, previous_selected, user_chose, enemy_lane) = snapshot;
+    let (bundle, dd, enemy_ids, previous_selected, user_chose, enemy_lane, pro_rec) = snapshot;
+    let pro_rec = pro_rec
+        .filter(|rec| rec.champion_id == bundle.main.champion_id && rec.role == bundle.main.role);
     let enemy_comp = analyze_composition(&enemy_ids, |id| dd.champion_profile(id).cloned());
     let set = build_variants(
         &bundle,
         dd.champion_profile(bundle.main.champion_id),
         &enemy_comp,
+        pro_rec.as_ref(),
         |id| {
             dd.champion(id)
                 .map(|c| c.name.clone())
@@ -1467,6 +1494,374 @@ fn refresh_league_snapshot(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
     });
 }
 
+/// Rol principal de la pool (el más repetido) para la tier list.
+fn main_pool_role(settings: &AppSettings) -> Role {
+    let mut best = Role::Jungle;
+    let mut best_count = 0;
+    for role in Role::all_known() {
+        let count = settings.pool.iter().filter(|e| e.role == role).count();
+        if count > best_count {
+            best_count = count;
+            best = role;
+        }
+    }
+    best
+}
+
+/// Pinta la tarjeta Meta desde el estado (pool destacada con ★).
+fn paint_meta(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
+    let (role_label, lines, changes, note) = {
+        let guard = ctx.state.lock().unwrap();
+        let pool_ids: Vec<i64> = guard
+            .settings
+            .pool
+            .iter()
+            .filter(|entry| entry.role == guard.meta_role)
+            .map(|entry| entry.champion_id)
+            .collect();
+        let format_entry = |entry: &rift_core::meta::TierEntry, pool: bool| {
+            format!(
+                "{}{} · {} · #{} · {:.1}% WR · {:.1}% pick",
+                if pool { "★ " } else { "" },
+                entry.champion_name,
+                entry.tier_label(),
+                entry.rank,
+                entry.win_rate * 100.0,
+                entry.pick_rate * 100.0
+            )
+        };
+        let (lines, changes, note) = match &guard.meta {
+            Some(meta) => {
+                let mut lines: Vec<String> = meta
+                    .entries
+                    .iter()
+                    .filter(|entry| pool_ids.contains(&entry.champion_id))
+                    .map(|entry| format_entry(entry, true))
+                    .collect();
+                lines.extend(
+                    meta.entries
+                        .iter()
+                        .filter(|entry| !pool_ids.contains(&entry.champion_id))
+                        .take(10)
+                        .map(|entry| format_entry(entry, false)),
+                );
+                let age_hours =
+                    (rift_core::model::now_unix().saturating_sub(meta.fetched_at_unix)) / 3600;
+                let note = format!(
+                    "Parche {} · Datos: OP.GG · {} · ★ = tu pool",
+                    meta.patch.as_deref().unwrap_or("?"),
+                    if age_hours == 0 {
+                        "actualizado hace menos de 1 h".to_string()
+                    } else {
+                        format!("actualizado hace {age_hours} h")
+                    }
+                );
+                (lines, meta.patch_changes.clone(), note)
+            }
+            None => (
+                Vec::new(),
+                Vec::new(),
+                guard
+                    .meta_error
+                    .clone()
+                    .unwrap_or_else(|| "Descargando tier list de OP.GG…".to_string()),
+            ),
+        };
+        (guard.meta_role.label_es().to_string(), lines, changes, note)
+    };
+    let _ = weak.upgrade_in_event_loop(move |ui| {
+        ui.set_meta_role_label(SharedString::from(role_label.as_str()));
+        ui.set_meta_lines(ModelRc::new(VecModel::from(
+            lines
+                .iter()
+                .map(|line| SharedString::from(line.as_str()))
+                .collect::<Vec<_>>(),
+        )));
+        ui.set_meta_changes(ModelRc::new(VecModel::from(
+            changes
+                .iter()
+                .map(|line| SharedString::from(line.as_str()))
+                .collect::<Vec<_>>(),
+        )));
+        ui.set_meta_note(SharedString::from(note.as_str()));
+    });
+}
+
+/// Descarga (o sirve de caché 24 h) la tier list del rol mostrado.
+fn ensure_meta(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
+    let (role, provider, pool_ids) = {
+        let mut guard = ctx.state.lock().unwrap();
+        if guard.meta_loading || guard.provider.is_none() {
+            paint_meta(ctx, weak);
+            return;
+        }
+        guard.meta_loading = true;
+        let pool_ids = guard
+            .settings
+            .pool
+            .iter()
+            .filter(|entry| entry.role == guard.meta_role)
+            .map(|entry| entry.champion_id)
+            .collect::<Vec<_>>();
+        (guard.meta_role, guard.provider.clone().unwrap(), pool_ids)
+    };
+    paint_meta(ctx, weak);
+    let ctx = ctx.clone();
+    let weak = weak.clone();
+    ctx.handle.clone().spawn(async move {
+        let result = provider.lane_meta(role, &pool_ids).await;
+        {
+            let mut guard = ctx.state.lock().unwrap();
+            guard.meta_loading = false;
+            match result {
+                Ok(meta) => {
+                    if guard.meta_role == role {
+                        if !meta.patch_changes.is_empty() {
+                            ctx.log.log(&format!(
+                                "meta: cambios de parche para tu pool: {}",
+                                meta.patch_changes.join(" · ")
+                            ));
+                        }
+                        guard.meta = Some(meta);
+                        guard.meta_error = None;
+                    }
+                }
+                Err(e) => {
+                    ctx.log.log(&format!("meta no descargado: {e}"));
+                    guard.meta_error = Some(format!("Sin tier list: {e}"));
+                }
+            }
+        }
+        paint_meta(&ctx, &weak);
+    });
+}
+
+/// Pinta la tarjeta Pro de la pool.
+fn paint_pro(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
+    let (lines, note) = {
+        let guard = ctx.state.lock().unwrap();
+        let lines: Vec<String> = guard
+            .pro_stats
+            .iter()
+            .map(|stats| {
+                let items: Vec<&str> = stats
+                    .top_items
+                    .iter()
+                    .take(3)
+                    .map(|(name, _)| name.as_str())
+                    .collect();
+                format!(
+                    "{} {} · {} partidas pro · {:.0}% WR · {} · parche {} · {}",
+                    stats.champion_name,
+                    stats.role.label_es(),
+                    stats.games,
+                    stats.win_rate().unwrap_or(0.0) * 100.0,
+                    stats.keystone.as_deref().unwrap_or("sin clave"),
+                    stats.latest_patch.as_deref().unwrap_or("?"),
+                    items.join(", ")
+                )
+            })
+            .collect();
+        let note = if guard.pro_status.is_empty() {
+            format!("{LEAGUEPEDIA_ATTRIBUTION} · caché local de días.")
+        } else {
+            guard.pro_status.clone()
+        };
+        (lines, note)
+    };
+    let _ = weak.upgrade_in_event_loop(move |ui| {
+        ui.set_pro_lines(ModelRc::new(VecModel::from(
+            lines
+                .iter()
+                .map(|line| SharedString::from(line.as_str()))
+                .collect::<Vec<_>>(),
+        )));
+        ui.set_pro_note(SharedString::from(note.as_str()));
+    });
+}
+
+/// Cliente Leaguepedia con login si hay credenciales guardadas.
+/// Devuelve (cliente, anónimo). El login fallido no bloquea: se sigue
+/// en anónimo y se dice en el estado.
+async fn leaguepedia_client(ctx: &AppCtx) -> (Option<LeaguepediaClient>, bool, Option<String>) {
+    let (username, has_password) = {
+        let guard = ctx.state.lock().unwrap();
+        (
+            guard.settings.fandom_username.clone(),
+            guard.has_fandom_password,
+        )
+    };
+    let mut client = match LeaguepediaClient::new() {
+        Ok(client) => client,
+        Err(e) => return (None, true, Some(e.to_string())),
+    };
+    if username.trim().is_empty() || !has_password {
+        return (Some(client), true, None);
+    }
+    match load_fandom_bot_password() {
+        Ok(Some(password)) => match client.login(username.trim(), &password).await {
+            Ok(()) => (Some(client), false, None),
+            Err(e) => {
+                ctx.log
+                    .log(&format!("login Leaguepedia falló, sigo anónimo: {e}"));
+                (Some(client), true, Some(e.to_string()))
+            }
+        },
+        _ => (Some(client), true, None),
+    }
+}
+
+/// Filas pro de un campeón+rol: caché fresca primero; si no, una
+/// consulta espaciada y a caché. Si la red falla, caché caducada.
+async fn pro_rows(
+    ctx: &AppCtx,
+    client: &mut Option<LeaguepediaClient>,
+    anonymous: bool,
+    champion: &ChampionRef,
+    role: Role,
+) -> Result<(Vec<rift_core::leaguepedia::ProGameRow>, bool), String> {
+    let cache = ProCache::new(ctx.paths.cache_dir.join("leaguepedia"));
+    let now = rift_core::model::now_unix();
+    if let Some((rows, cached_anonymous)) = cache.load_fresh(champion.id, role, now) {
+        return Ok((rows, cached_anonymous));
+    }
+    let Some(client) = client.as_mut() else {
+        return cache
+            .load_any(champion.id, role)
+            .ok_or_else(|| "sin cliente Leaguepedia ni caché".to_string());
+    };
+    match client.champion_rows(&champion.name, role, 50).await {
+        Ok(rows) => {
+            let _ = cache.save(champion.id, role, &rows, anonymous);
+            Ok((rows, anonymous))
+        }
+        Err(e) => cache
+            .load_any(champion.id, role)
+            .ok_or_else(|| e.to_string()),
+    }
+}
+
+/// Resumen pro de la pool en segundo plano (consultas espaciadas;
+/// con caché fresca no hay red).
+fn ensure_pro_pool(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
+    let (pool, dd) = {
+        let mut guard = ctx.state.lock().unwrap();
+        if guard.pro_loading || guard.dd.is_none() || guard.settings.pool.is_empty() {
+            paint_pro(ctx, weak);
+            return;
+        }
+        guard.pro_loading = true;
+        (guard.settings.pool.clone(), guard.dd.clone().unwrap())
+    };
+    paint_pro(ctx, weak);
+    let ctx = ctx.clone();
+    let weak = weak.clone();
+    ctx.handle.clone().spawn(async move {
+        let (mut client, anonymous, login_error) = leaguepedia_client(&ctx).await;
+        let mut stats = Vec::new();
+        let mut first_error: Option<String> = login_error;
+        for entry in &pool {
+            let Some(champion) = dd.champion(entry.champion_id).cloned() else {
+                continue;
+            };
+            match pro_rows(&ctx, &mut client, anonymous, &champion, entry.role).await {
+                Ok((rows, row_anonymous)) => {
+                    if let Some(stat) =
+                        aggregate_pro_stats(&rows, &champion, entry.role, row_anonymous)
+                    {
+                        stats.push(stat);
+                    }
+                }
+                Err(e) => {
+                    if first_error.is_none() {
+                        first_error = Some(e);
+                    }
+                }
+            }
+        }
+        {
+            let mut guard = ctx.state.lock().unwrap();
+            guard.pro_loading = false;
+            if !stats.is_empty() {
+                guard.pro_stats = stats;
+            }
+            guard.pro_status = match (&first_error, anonymous) {
+                (Some(error), _) => format!("{error} · {LEAGUEPEDIA_ATTRIBUTION}."),
+                (None, true) => format!("Modo anónimo (caché 7 días). {LEAGUEPEDIA_ATTRIBUTION}."),
+                (None, false) => format!("Con tu cuenta de Fandom. {LEAGUEPEDIA_ATTRIBUTION}."),
+            };
+        }
+        paint_pro(&ctx, &weak);
+    });
+}
+
+/// Variante Pro para la recomendación actual, si Leaguepedia la
+/// sostiene. Una consulta cacheada por campeón+rol; al llegar se
+/// reconstruyen las variantes sin refetch de la principal.
+fn ensure_pro_current(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
+    let (champion, role, mode, dd, principal) = {
+        let mut guard = ctx.state.lock().unwrap();
+        let (Some(bundle), Some(dd)) = (guard.bundle.clone(), guard.dd.clone()) else {
+            return;
+        };
+        let key = (bundle.main.champion_id, bundle.main.role);
+        if guard.pro_fetch_key == Some(key) {
+            return;
+        }
+        guard.pro_fetch_key = Some(key);
+        let champion = ChampionRef {
+            id: bundle.main.champion_id,
+            key: String::new(),
+            name: bundle.main.champion_name.clone(),
+        };
+        (
+            champion,
+            bundle.main.role,
+            bundle.main.mode,
+            dd,
+            bundle.main.clone(),
+        )
+    };
+    let ctx = ctx.clone();
+    let weak = weak.clone();
+    ctx.handle.clone().spawn(async move {
+        let (mut client, anonymous, _) = leaguepedia_client(&ctx).await;
+        match pro_rows(&ctx, &mut client, anonymous, &champion, role).await {
+            Ok((rows, _)) => {
+                let pro = build_pro_recommendation(
+                    &rows,
+                    &champion,
+                    role,
+                    mode,
+                    &dd,
+                    Some(&principal),
+                    rift_core::model::now_unix(),
+                );
+                if let Some(pro) = pro {
+                    ctx.log.log(&format!(
+                        "variante Pro disponible: {} ({} partidas pro)",
+                        pro.champion_name,
+                        pro.sample_size.unwrap_or(0)
+                    ));
+                    {
+                        let mut guard = ctx.state.lock().unwrap();
+                        // Solo si sigue siendo el campeón en pantalla.
+                        if guard.bundle.as_ref().map(|bundle| bundle.main.champion_id)
+                            == Some(champion.id)
+                        {
+                            guard.pro_rec = Some(pro);
+                        }
+                    }
+                    rebuild_variants(&ctx, &weak);
+                }
+            }
+            Err(e) => {
+                ctx.log.log(&format!("datos pro no obtenidos: {e}"));
+            }
+        }
+    });
+}
+
 /// Pide la recomendación para el campeón/rol activos (manual o detectado).
 fn fetch_recommendation(ctx: &AppCtx, weak: slint::Weak<AppWindow>, force: bool) {
     let (champion, role, mode, provider) = {
@@ -1525,6 +1920,8 @@ fn fetch_recommendation(ctx: &AppCtx, weak: slint::Weak<AppWindow>, force: bool)
                     guard.bundle = Some(bundle);
                     guard.selected_variant = None;
                     guard.variant_user_chose = false;
+                    guard.pro_rec = None;
+                    guard.pro_fetch_key = None;
                 }
                 set_status(
                     &weak,
@@ -1536,6 +1933,7 @@ fn fetch_recommendation(ctx: &AppCtx, weak: slint::Weak<AppWindow>, force: bool)
                 paint_personal(&ctx, &weak);
                 refresh_draft(&ctx, &weak);
                 rebuild_variants(&ctx, &weak);
+                ensure_pro_current(&ctx, &weak);
             }
             Err(e) => {
                 ctx.log.log(&format!("recomendación fallida: {e}"));
@@ -1549,9 +1947,9 @@ fn fetch_recommendation(ctx: &AppCtx, weak: slint::Weak<AppWindow>, force: bool)
     });
 }
 
-/// Abre una URL https://op.gg/ en el navegador por defecto.
+/// Abre una URL conocida (OP.GG o Leaguepedia) en el navegador.
 fn open_opgg_url(url: &str) {
-    if !url.starts_with("https://op.gg/") {
+    if !url.starts_with("https://op.gg/") && !url.starts_with("https://lol.fandom.com/") {
         return;
     }
     #[cfg(target_os = "windows")]
@@ -2066,7 +2464,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(&paths.data_dir)?;
 
     let log = Arc::new(DiagLog::new(paths.config_dir.join("rift-companion.log")));
-    log.log("arranque de Rift Companion 0.6");
+    log.log("arranque de Rift Companion 0.9");
 
     // Posición de ventana recordada entre sesiones.
     let window_path = paths.config_dir.join("window.json");
@@ -2137,12 +2535,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
+    let has_fandom_password = matches!(load_fandom_bot_password(), Ok(Some(_)));
     let state = Arc::new(Mutex::new(AppState {
         manual_role: Role::Mid,
         auto_role: Role::Unknown,
+        meta_role: main_pool_role(&settings),
         settings: settings.clone(),
         riot,
         has_api_key,
+        has_fandom_password,
         store,
         ..Default::default()
     }));
@@ -2182,6 +2583,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ui.set_settings_status(SharedString::from(key_status.as_str()));
     }
     ui.set_pool_text(SharedString::from(pool_to_text(&settings.pool).as_str()));
+    ui.set_fandom_username(SharedString::from(settings.fandom_username.as_str()));
+    ui.set_has_fandom_password(has_fandom_password);
     ui.set_auto_apply(settings.auto_apply);
     ui.set_guardrail_loss_input(SharedString::from(
         settings.guardrail_loss_streak.to_string().as_str(),
@@ -2241,9 +2644,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         dd.clone(),
                     )
                     .ok()
-                    .map(|provider| match store {
-                        Some(store) => Arc::new(provider.with_store(store)),
-                        None => Arc::new(provider),
+                    .map(|provider| {
+                        let provider = provider.with_meta_cache(rift_core::meta::MetaCache::new(
+                            paths.cache_dir.join("meta"),
+                        ));
+                        match store {
+                            Some(store) => Arc::new(provider.with_store(store)),
+                            None => Arc::new(provider),
+                        }
                     });
 
                     let champion_names: Vec<SharedString> = dd
@@ -2275,6 +2683,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     // y el colector muestra la muestra ya acumulada.
                     ensure_profile(&ctx, &weak);
                     paint_collector_status(&ctx, &weak);
+                    ensure_meta(&ctx, &weak);
+                    ensure_pro_pool(&ctx, &weak);
                 }
                 Err(e) => {
                     log.log(&format!("Data Dragon falló: {e}"));
@@ -2921,6 +3331,140 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
+    // --- Meta y Leaguepedia (v0.9) ---
+    {
+        let ctx = ctx.clone();
+        let weak = ui.as_weak();
+        ui.on_meta_role_selected(move |label| {
+            {
+                let mut guard = ctx.state.lock().unwrap();
+                guard.meta_role = role_from_label(label.as_str());
+                guard.meta = None;
+                guard.meta_error = None;
+            }
+            ensure_meta(&ctx, &weak);
+        });
+    }
+    {
+        let ctx = ctx.clone();
+        let weak = ui.as_weak();
+        ui.on_save_fandom_clicked(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let username = ui.get_fandom_username().to_string();
+            let password = ui.get_fandom_password_input().to_string();
+            {
+                let mut guard = ctx.state.lock().unwrap();
+                guard.settings.fandom_username = username.trim().to_string();
+            }
+            ctx.save_settings();
+            if password.trim().is_empty() {
+                ui.set_leaguepedia_status(SharedString::from(
+                    "Usuario guardado. Escribe la bot password para guardarla también.",
+                ));
+                return;
+            }
+            match store_fandom_bot_password(&password) {
+                Ok(()) => {
+                    ctx.state.lock().unwrap().has_fandom_password = true;
+                    ctx.log
+                        .log("bot password de Fandom guardada en el almacén del sistema");
+                    ui.set_fandom_password_input(SharedString::from(""));
+                    ui.set_has_fandom_password(true);
+                    ui.set_leaguepedia_status(SharedString::from(
+                        "Bot password guardada en el almacén de credenciales del sistema.",
+                    ));
+                    ensure_pro_pool(&ctx, &weak);
+                }
+                Err(e) => {
+                    ui.set_leaguepedia_status(SharedString::from(e.to_string().as_str()));
+                }
+            }
+        });
+    }
+    {
+        let ctx = ctx.clone();
+        let weak = ui.as_weak();
+        ui.on_delete_fandom_clicked(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            match delete_fandom_bot_password() {
+                Ok(()) => {
+                    ctx.state.lock().unwrap().has_fandom_password = false;
+                    ctx.log
+                        .log("bot password de Fandom borrada del almacén del sistema");
+                    ui.set_has_fandom_password(false);
+                    ui.set_leaguepedia_status(SharedString::from(
+                        "Bot password borrada. Se sigue en modo anónimo.",
+                    ));
+                }
+                Err(e) => {
+                    ui.set_leaguepedia_status(SharedString::from(e.to_string().as_str()));
+                }
+            }
+        });
+    }
+    {
+        let ctx = ctx.clone();
+        let weak = ui.as_weak();
+        ui.on_test_fandom_clicked(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let username = ui.get_fandom_username().to_string();
+            let typed = ui.get_fandom_password_input().to_string();
+            ui.set_leaguepedia_status(SharedString::from("Probando conexión con Leaguepedia…"));
+            let ctx = ctx.clone();
+            let weak = weak.clone();
+            ctx.handle.clone().spawn(async move {
+                let password = if typed.trim().is_empty() {
+                    load_fandom_bot_password().ok().flatten()
+                } else {
+                    Some(typed)
+                };
+                let status = match (username.trim().is_empty(), password) {
+                    (false, Some(password)) => match LeaguepediaClient::new() {
+                        Ok(mut client) => match client.login(username.trim(), &password).await {
+                            Ok(()) => {
+                                // Solo se guarda si el login funciona.
+                                match store_fandom_bot_password(&password) {
+                                    Ok(()) => {
+                                        {
+                                            let mut guard = ctx.state.lock().unwrap();
+                                            guard.settings.fandom_username =
+                                                username.trim().to_string();
+                                            guard.has_fandom_password = true;
+                                        }
+                                        ctx.save_settings();
+                                        let weak2 = weak.clone();
+                                        let _ = weak2.upgrade_in_event_loop(|ui| {
+                                            ui.set_has_fandom_password(true);
+                                            ui.set_fandom_password_input(SharedString::from(""));
+                                        });
+                                        "Conexión correcta: login de bot password aceptado y guardado."
+                                            .to_string()
+                                    }
+                                    Err(e) => e.to_string(),
+                                }
+                            }
+                            Err(e) => e.to_string(),
+                        },
+                        Err(e) => e.to_string(),
+                    },
+                    _ => "Escribe tu usuario de Fandom y la bot password para probar. \
+                          Sin ellos se usa el modo anónimo."
+                        .to_string(),
+                };
+                ctx.log.log("prueba de conexión Leaguepedia terminada");
+                let _ = weak.upgrade_in_event_loop(move |ui| {
+                    ui.set_leaguepedia_status(SharedString::from(status.as_str()));
+                });
+                ensure_pro_pool(&ctx, &weak);
+            });
+        });
+    }
+    {
+        ui.on_open_leaguepedia_help_clicked(move || {
+            open_opgg_url("https://lol.fandom.com/wiki/Special:BotPasswords");
+        });
+    }
+
     // --- Colector local ---
     {
         let ctx = ctx.clone();
@@ -2953,6 +3497,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ui.set_pool_text(SharedString::from(pool_to_text(&entries).as_str()));
             paint_collector_status(&ctx, &weak);
             paint_session(&ctx, &weak);
+            {
+                let mut guard = ctx.state.lock().unwrap();
+                guard.meta_role = main_pool_role(&guard.settings.clone());
+            }
+            ensure_meta(&ctx, &weak);
+            ensure_pro_pool(&ctx, &weak);
             ctx.state.lock().unwrap().draft_signature = String::new();
             refresh_draft(&ctx, &weak);
         });

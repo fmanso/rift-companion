@@ -34,6 +34,7 @@ fn variant_suffix(rec: &Recommendation) -> &'static str {
     match rec.variant_label.as_deref() {
         Some(label) if label.starts_with("Contra") => " VS",
         Some(label) if label.starts_with("Mayor") => " WR",
+        Some(label) if label.starts_with("Pro") => " PRO",
         Some(_) => " *",
         None => "",
     }
@@ -61,6 +62,7 @@ pub fn source_short_label(rec: &Recommendation) -> &'static str {
     match rec.source {
         RecommendationSource::Local => "Local",
         RecommendationSource::Preset => "Preset",
+        RecommendationSource::Pro => "Pro",
         _ => "OP.GG",
     }
 }
