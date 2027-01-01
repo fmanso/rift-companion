@@ -81,6 +81,10 @@ pub struct AppSettings {
     /// [`normalize_font_scale_percent`]).
     #[serde(default = "default_font_scale_percent")]
     pub font_scale_percent: u32,
+    /// Parche cuyas notas de pool ya descartaste (v0.15): «16.24».
+    /// Vacío = ninguna; al cambiar de parche vuelven a salir.
+    #[serde(default)]
+    pub dismissed_patch_notes: String,
 }
 
 /// Escalas de letra válidas, en porcentaje.
@@ -135,6 +139,7 @@ impl Default for AppSettings {
             minimize_to_tray: false,
             global_hotkey: true,
             font_scale_percent: default_font_scale_percent(),
+            dismissed_patch_notes: String::new(),
         }
     }
 }

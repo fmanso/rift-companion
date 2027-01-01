@@ -5,7 +5,126 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-const BASE: &str = "https://ddragon.leagueoflegends.com";
+pub(crate) const BASE: &str = "https://ddragon.leagueoflegends.com";
+
+/// Tooltip de un objeto, runa o hechizo (v0.15): título, línea de
+/// coste/contexto y descripción breve ya saneada de HTML. Las
+/// descripciones vienen de Data Dragon en español (es_ES) cuando
+/// están; si solo hay inglés, `spanish` es false y la UI lo etiqueta.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Tooltip {
+    pub title: String,
+    pub subtitle: String,
+    pub body: String,
+    pub spanish: bool,
+}
+
+/// Sanea una descripción de Data Dragon: quita etiquetas HTML
+/// (`<mainText>`, `<stats>`, `<br>`, `<passive>`…), convierte los
+/// saltos en « · » y colapsa espacios. Las plantillas sin resolver
+/// (`@Var@`, `{{ var }}`) se quitan para no enseñar ruido.
+pub fn sanitize_description(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '<' => {
+                // Etiqueta: se salta entera; <br> deja separador.
+                let mut tag = String::new();
+                for next in chars.by_ref() {
+                    if next == '>' {
+                        break;
+                    }
+                    tag.push(next);
+                }
+                if tag.trim().trim_start_matches('/').starts_with("br") {
+                    out.push_str(" · ");
+                } else {
+                    out.push(' ');
+                }
+            }
+            '@' => {
+                // Plantilla @Variable@: fuera, con su cierre si existe.
+                let mut closed = false;
+                for next in chars.by_ref() {
+                    if next == '@' {
+                        closed = true;
+                        break;
+                    }
+                    if next.is_whitespace() {
+                        break;
+                    }
+                }
+                if closed {
+                    out.push(' ');
+                }
+            }
+            '{' if chars.peek() == Some(&'{') => {
+                // Plantilla {{ variable }}: fuera.
+                let mut previous = '\0';
+                for next in chars.by_ref() {
+                    if previous == '}' && next == '}' {
+                        break;
+                    }
+                    previous = next;
+                }
+                out.push(' ');
+            }
+            '&' => {
+                // Entidades HTML frecuentes.
+                let mut entity = String::new();
+                let mut closed = false;
+                for next in chars.by_ref() {
+                    if next == ';' {
+                        closed = true;
+                        break;
+                    }
+                    if entity.len() > 8 || next.is_whitespace() {
+                        break;
+                    }
+                    entity.push(next);
+                }
+                if closed {
+                    match entity.as_str() {
+                        "amp" => out.push('&'),
+                        "lt" => out.push('<'),
+                        "gt" => out.push('>'),
+                        "quot" => out.push('"'),
+                        "nbsp" => out.push(' '),
+                        _ => out.push(' '),
+                    }
+                } else {
+                    out.push('&');
+                    out.push_str(&entity);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    // Colapsa espacios y limpia separadores repetidos o en los bordes.
+    let mut cleaned = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    while cleaned.contains("· ·") {
+        cleaned = cleaned.replace("· ·", "·");
+    }
+    cleaned
+        .trim()
+        .trim_matches(|c| c == '·' || c == ' ')
+        .to_string()
+}
+
+/// Descripción breve para tooltip: primera frase útil, recortada.
+fn brief_description(raw: &str) -> String {
+    let clean = sanitize_description(raw);
+    const MAX: usize = 320;
+    if clean.chars().count() <= MAX {
+        return clean;
+    }
+    let cut: String = clean.chars().take(MAX).collect();
+    match cut.rfind(". ") {
+        Some(at) if at > 120 => cut[..=at].to_string(),
+        _ => format!("{}…", cut.trim_end()),
+    }
+}
 /// Fragmentos de estadística: no vienen en runesReforged.json.
 pub const STAT_SHARD_IDS: [i64; 9] = [5001, 5002, 5003, 5005, 5007, 5008, 5010, 5011, 5013];
 pub const DEFAULT_SHARDS: [i64; 3] = [5008, 5008, 5001];
@@ -101,6 +220,11 @@ pub struct DataDragon {
     spells: HashMap<i64, NamedId>,
     spell_by_name: HashMap<String, i64>,
     spell_key: HashMap<i64, String>,
+    /// Tooltips por ID (v0.15): en inglés desde `from_json`, y en
+    /// español tras `add_spanish_tooltips` cuando es_ES responde.
+    item_tooltips: HashMap<i64, Tooltip>,
+    rune_tooltips: HashMap<i64, Tooltip>,
+    spell_tooltips: HashMap<i64, Tooltip>,
 }
 
 fn alias(normalized: &str) -> &str {
@@ -110,6 +234,112 @@ fn alias(normalized: &str) -> &str {
         "renataglasc" => "renata",
         other => other,
     }
+}
+
+/// Tooltip de objeto desde su entrada de item.json.
+fn item_tooltip(id: i64, name: &str, item: &Value, spanish: bool) -> Tooltip {
+    let total = item
+        .get("gold")
+        .and_then(|g| g.get("total"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let description = item
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let plaintext = item
+        .get("plaintext")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let body = if description.trim().is_empty() {
+        brief_description(plaintext)
+    } else {
+        brief_description(description)
+    };
+    let _ = id;
+    Tooltip {
+        title: name.to_string(),
+        subtitle: if total > 0 {
+            format!("{total} de oro")
+        } else {
+            String::new()
+        },
+        body,
+        spanish,
+    }
+}
+
+/// Tooltip de runa desde su entrada de runesReforged.json.
+fn rune_tooltip(name: &str, style_name: &str, perk: &Value, spanish: bool) -> Tooltip {
+    let raw = perk
+        .get("longDesc")
+        .and_then(Value::as_str)
+        .filter(|d| !d.trim().is_empty())
+        .or_else(|| perk.get("shortDesc").and_then(Value::as_str))
+        .unwrap_or_default();
+    Tooltip {
+        title: name.to_string(),
+        subtitle: style_name.to_string(),
+        body: brief_description(raw),
+        spanish,
+    }
+}
+
+/// Tooltip de hechizo de invocador desde summoner.json.
+fn spell_tooltip(name: &str, spell: &Value, spanish: bool) -> Tooltip {
+    let cooldown = spell
+        .get("cooldownBurn")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    Tooltip {
+        title: name.to_string(),
+        subtitle: if cooldown.is_empty() {
+            String::new()
+        } else if spanish {
+            format!("Enfriamiento: {cooldown} s")
+        } else {
+            format!("Cooldown: {cooldown} s")
+        },
+        body: brief_description(
+            spell
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+        ),
+        spanish,
+    }
+}
+
+/// Fragmentos de estadística: no vienen en runesReforged.json, así
+/// que su tooltip es propio y en español.
+fn shard_tooltip(id: i64) -> Option<Tooltip> {
+    let (title, body) = match id {
+        5001 => ("Vida escalada", "Vida que crece con el nivel."),
+        5002 => ("Armadura", "Armadura adicional."),
+        5003 => ("Resistencia mágica", "Resistencia mágica adicional."),
+        5005 => ("Velocidad de ataque", "Velocidad de ataque adicional."),
+        5007 => (
+            "Aceleración de habilidades",
+            "Aceleración de habilidades adicional.",
+        ),
+        5008 => (
+            "Fuerza adaptable",
+            "Daño de ataque o poder de habilidad, según lo que más tengas.",
+        ),
+        5010 => (
+            "Velocidad de movimiento",
+            "Velocidad de movimiento adicional.",
+        ),
+        5011 => ("Vida", "Vida adicional."),
+        5013 => ("Tenacidad", "Tenacidad y resistencia a ralentizaciones."),
+        _ => return None,
+    };
+    Some(Tooltip {
+        title: title.to_string(),
+        subtitle: "Fragmento".to_string(),
+        body: body.to_string(),
+        spanish: true,
+    })
 }
 
 impl DataDragon {
@@ -208,6 +438,8 @@ impl DataDragon {
                             })
                             .unwrap_or_default()
                     };
+                    dd.item_tooltips
+                        .insert(id, item_tooltip(id, name, item, false));
                     dd.item_infos.insert(
                         id,
                         ItemInfo {
@@ -265,6 +497,10 @@ impl DataDragon {
                                     ) {
                                         dd.rune_by_name.insert(normalize_name(name), id);
                                         dd.rune_style.insert(id, style_id);
+                                        dd.rune_tooltips.insert(
+                                            id,
+                                            rune_tooltip(name, style_name, perk, false),
+                                        );
                                         dd.runes.insert(
                                             id,
                                             NamedId {
@@ -296,6 +532,8 @@ impl DataDragon {
                     dd.spell_by_name.insert(normalize_name(name), id);
                     dd.spell_by_name.insert(normalize_name(key), id);
                     dd.spell_key.insert(id, key.clone());
+                    dd.spell_tooltips
+                        .insert(id, spell_tooltip(name, spell, false));
                     dd.spells.insert(
                         id,
                         NamedId {
@@ -345,7 +583,96 @@ impl DataDragon {
                 fetch_cached(&client, &url, &path, Duration::from_secs(30 * 24 * 3600)).await?,
             );
         }
-        Self::from_json(version, &parts[0], &parts[1], &parts[2], &parts[3])
+        let mut dd = Self::from_json(version.clone(), &parts[0], &parts[1], &parts[2], &parts[3])?;
+        // Tooltips en español (v0.15): es_ES con caché larga por
+        // versión; si falla, quedan los de inglés etiquetados.
+        let mut spanish_parts = Vec::new();
+        for file in ["item", "runesReforged", "summoner"] {
+            let url = format!("{BASE}/cdn/{version}/data/es_ES/{file}.json");
+            let path = dir.join(format!("{version}-{file}-es.json"));
+            spanish_parts.push(
+                fetch_cached(&client, &url, &path, Duration::from_secs(30 * 24 * 3600))
+                    .await
+                    .unwrap_or(Value::Null),
+            );
+        }
+        dd.add_spanish_tooltips(&spanish_parts[0], &spanish_parts[1], &spanish_parts[2]);
+        Ok(dd)
+    }
+
+    /// Sustituye los tooltips por su versión en español (es_ES) donde
+    /// exista. Los nombres para resolver OP.GG siguen en inglés: solo
+    /// cambia el texto del tooltip. Entradas ausentes o vacías dejan
+    /// el tooltip en inglés, etiquetado como tal al mostrarlo.
+    pub fn add_spanish_tooltips(&mut self, items: &Value, runes: &Value, spells: &Value) {
+        if let Some(data) = items.get("data").and_then(Value::as_object) {
+            for (id_str, item) in data {
+                if let (Ok(id), Some(name)) = (
+                    id_str.parse::<i64>(),
+                    item.get("name").and_then(Value::as_str),
+                ) {
+                    let tooltip = item_tooltip(id, name, item, true);
+                    if !tooltip.body.is_empty() {
+                        self.item_tooltips.insert(id, tooltip);
+                    }
+                }
+            }
+        }
+        if let Some(styles) = runes.as_array() {
+            for style in styles {
+                let style_name = style.get("name").and_then(Value::as_str).unwrap_or("");
+                if let Some(slots) = style.get("slots").and_then(Value::as_array) {
+                    for slot in slots {
+                        if let Some(perks) = slot.get("runes").and_then(Value::as_array) {
+                            for perk in perks {
+                                if let (Some(id), Some(name)) = (
+                                    perk.get("id").and_then(Value::as_i64),
+                                    perk.get("name").and_then(Value::as_str),
+                                ) {
+                                    let tooltip = rune_tooltip(name, style_name, perk, true);
+                                    if !tooltip.body.is_empty() {
+                                        self.rune_tooltips.insert(id, tooltip);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(data) = spells.get("data").and_then(Value::as_object) {
+            for (key, spell) in data {
+                let id = spell
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .and_then(|v| v.parse::<i64>().ok());
+                let name = spell.get("name").and_then(Value::as_str).unwrap_or(key);
+                if let Some(id) = id {
+                    let tooltip = spell_tooltip(name, spell, true);
+                    if !tooltip.body.is_empty() {
+                        self.spell_tooltips.insert(id, tooltip);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Tooltip de un objeto: nombre, coste y descripción breve.
+    pub fn item_tooltip(&self, id: i64) -> Option<Tooltip> {
+        self.item_tooltips.get(&id).cloned()
+    }
+
+    /// Tooltip de una runa o fragmento de estadística.
+    pub fn rune_tooltip(&self, id: i64) -> Option<Tooltip> {
+        self.rune_tooltips
+            .get(&id)
+            .cloned()
+            .or_else(|| shard_tooltip(id))
+    }
+
+    /// Tooltip de un hechizo de invocador.
+    pub fn spell_tooltip(&self, id: i64) -> Option<Tooltip> {
+        self.spell_tooltips.get(&id).cloned()
     }
 
     pub fn champion(&self, id: i64) -> Option<&ChampionRef> {
@@ -475,7 +802,7 @@ impl DataDragon {
     }
 }
 
-async fn fetch_cached(
+pub(crate) async fn fetch_cached(
     client: &reqwest::Client,
     url: &str,
     path: &Path,
@@ -619,6 +946,68 @@ mod tests {
         assert!(wukong.is_tank() && wukong.is_frontline());
         assert!(wukong.physical_weight() > 0.5);
         assert!(dd.champion_profile(999999).is_none());
+    }
+
+    #[test]
+    fn sanitize_description_strips_html_and_templates() {
+        assert_eq!(
+            sanitize_description("<mainText><stats>80 Ability Power</stats><br><passive>Echo:</passive> Deals @Damage@ magic &amp; more {{ scale }} damage.</mainText>"),
+            "80 Ability Power · Echo: Deals magic & more damage."
+        );
+        assert_eq!(sanitize_description("  Sin   HTML  "), "Sin HTML");
+        assert_eq!(sanitize_description("<br><br>"), "");
+    }
+
+    #[test]
+    fn tooltips_prefer_spanish_and_fall_back_to_english() {
+        let mut dd = DataDragon::from_json(
+            "15.1.1".into(),
+            &json!({"data": {"Ahri": {"key": "103", "name": "Ahri"}}}),
+            &json!({"data": {"6655": {
+                "name": "Luden's Companion",
+                "description": "<mainText><stats>80 Ability Power</stats><br>Echoes.</mainText>",
+                "gold": {"base": 650, "purchasable": true, "total": 2850}
+            }}}),
+            &json!([{"id": 8200, "name": "Sorcery", "slots": [{"runes": [
+                {"id": 8214, "name": "Summon Aery", "longDesc": "Sends Aery to a target."}
+            ]}]}]),
+            &json!({"data": {"SummonerFlash": {
+                "key": "4", "name": "Flash", "cooldownBurn": "300",
+                "description": "Teleports your champion a short distance."
+            }}}),
+        )
+        .unwrap();
+        // Sin es_ES: inglés, etiquetado como no español.
+        let item = dd.item_tooltip(6655).unwrap();
+        assert_eq!(item.subtitle, "2850 de oro");
+        assert!(item.body.contains("80 Ability Power"));
+        assert!(!item.spanish);
+        assert_eq!(dd.spell_tooltip(4).unwrap().subtitle, "Cooldown: 300 s");
+        // Fragmento: tooltip propio en español.
+        let shard = dd.rune_tooltip(5008).unwrap();
+        assert_eq!(shard.title, "Fuerza adaptable");
+        assert!(shard.spanish);
+
+        dd.add_spanish_tooltips(
+            &json!({"data": {"6655": {
+                "name": "Compañero de Luden",
+                "description": "<mainText><stats>80 de poder de habilidad</stats><br>Ecos.</mainText>",
+                "gold": {"total": 2850}
+            }}}),
+            &json!([{"id": 8200, "name": "Brujería", "slots": [{"runes": [
+                {"id": 8214, "name": "Invocar a Aery", "longDesc": "Envía a Aery a un objetivo."}
+            ]}]}]),
+            &json!({"data": {"SummonerFlash": {
+                "key": "4", "name": "Destello", "cooldownBurn": "300",
+                "description": "Teleporta a tu campeón una corta distancia."
+            }}}),
+        );
+        let item = dd.item_tooltip(6655).unwrap();
+        assert_eq!(item.title, "Compañero de Luden");
+        assert!(item.spanish);
+        assert_eq!(dd.rune_tooltip(8214).unwrap().subtitle, "Brujería");
+        assert_eq!(dd.spell_tooltip(4).unwrap().title, "Destello");
+        assert!(dd.item_tooltip(999999).is_none());
     }
 
     /// Caos de fuente: con la red muerta se sirve la caché vieja en

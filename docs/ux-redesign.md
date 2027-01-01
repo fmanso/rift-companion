@@ -170,6 +170,9 @@ La build es una secuencia de compra, no una lista de objetos finales:
 | Matchup en detalle (v0.14) | Tarjeta «Tu línea» en el raíl, solo con rival visible; detalle plegado |
 | Ruta de componentes (v0.14) | Plegable en la build + bloque «Componentes» en el item set aplicado |
 | Hueco de composición (v0.14) | Una línea en la tarjeta Draft, con cobertura de tu pool |
+| Plan de la semana (v0.15) | Tarjeta en Progreso: hechos con cifra y una recomendación; sin muestra dice qué falta |
+| Notas de parche de tu pool (v0.15) | Tarjeta descartable en Progreso, solo al cambiar de parche |
+| Tooltips de build (v0.15) | Tarjeta flotante abajo al pasar el ratón o tocar objeto/runa/hechizo; lejos de Aplicar |
 | Enlace OP.GG | Cabecera de Partida |
 | Acerca de / atribuciones | Ajustes + diálogo |
 

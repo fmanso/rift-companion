@@ -14,6 +14,11 @@ export struct IconItem {
     label: string,
     has-icon: bool,
     step: string,
+    // Tooltip (v0.15): título, coste/contexto y descripción breve.
+    // Vacío = sin tooltip (p. ej. iconos de campeón).
+    tooltip-title: string,
+    tooltip-subtitle: string,
+    tooltip-body: string,
 }
 
 export struct VariantItem {
@@ -354,6 +359,8 @@ component EmptyState inherits VerticalLayout {
 // Icono con nombre corto debajo (runas, hechizos, objetos).
 component IconTile inherits VerticalLayout {
     in property <IconItem> item;
+    callback tooltip-shown(string, string, string);
+    callback tooltip-hidden();
     width: 58px;
     spacing: 4px;
     alignment: start;
@@ -380,6 +387,20 @@ component IconTile inherits VerticalLayout {
             horizontal-alignment: center;
             vertical-alignment: center;
         }
+        // Tooltip al pasar el ratón o tocar (v0.15).
+        if root.item.tooltip-title != "": TouchArea {
+            mouse-cursor: pointer;
+            changed has-hover => {
+                if (self.has-hover) {
+                    root.tooltip-shown(root.item.tooltip-title, root.item.tooltip-subtitle, root.item.tooltip-body);
+                } else {
+                    root.tooltip-hidden();
+                }
+            }
+            clicked => {
+                root.tooltip-shown(root.item.tooltip-title, root.item.tooltip-subtitle, root.item.tooltip-body);
+            }
+        }
     }
     Text {
         text: root.item.label;
@@ -393,13 +414,19 @@ component IconTile inherits VerticalLayout {
 component ItemGroup inherits VerticalLayout {
     in property <string> title;
     in property <[IconItem]> items;
+    callback tooltip-shown(string, string, string);
+    callback tooltip-hidden();
     spacing: 8px;
     Label { text: root.title; }
     if root.items.length == 0: Caption { text: "Sin datos."; }
     HorizontalLayout {
         spacing: 6px;
         alignment: start;
-        for item in root.items: IconTile { item: item; }
+        for item in root.items: IconTile {
+            item: item;
+            tooltip-shown(title, subtitle, body) => { root.tooltip-shown(title, subtitle, body); }
+            tooltip-hidden => { root.tooltip-hidden(); }
+        }
     }
 }
 
@@ -408,6 +435,8 @@ component ItemGroup inherits VerticalLayout {
 // como opciones, sin número.
 component PurchaseSequence inherits VerticalLayout {
     in property <[IconItem]> items;
+    callback tooltip-shown(string, string, string);
+    callback tooltip-hidden();
     spacing: 6px;
     Label { text: "ORDEN DE COMPRA"; }
     if root.items.length == 0: Caption { text: "Sin datos."; }
@@ -452,6 +481,19 @@ component PurchaseSequence inherits VerticalLayout {
                 horizontal-alignment: center;
                 vertical-alignment: center;
             }
+            if item.tooltip-title != "": TouchArea {
+                mouse-cursor: pointer;
+                changed has-hover => {
+                    if (self.has-hover) {
+                        root.tooltip-shown(item.tooltip-title, item.tooltip-subtitle, item.tooltip-body);
+                    } else {
+                        root.tooltip-hidden();
+                    }
+                }
+                clicked => {
+                    root.tooltip-shown(item.tooltip-title, item.tooltip-subtitle, item.tooltip-body);
+                }
+            }
         }
         Text {
             text: item.label;
@@ -469,17 +511,27 @@ component PurchaseSequence inherits VerticalLayout {
 component RuneRows inherits VerticalLayout {
     in property <[IconItem]> primary;
     in property <[IconItem]> secondary;
+    callback tooltip-shown(string, string, string);
+    callback tooltip-hidden();
     spacing: 8px;
     Label { text: "RUNAS"; }
     HorizontalLayout {
         spacing: 6px;
         alignment: start;
-        for item in root.primary: IconTile { item: item; }
+        for item in root.primary: IconTile {
+            item: item;
+            tooltip-shown(title, subtitle, body) => { root.tooltip-shown(title, subtitle, body); }
+            tooltip-hidden => { root.tooltip-hidden(); }
+        }
     }
     HorizontalLayout {
         spacing: 6px;
         alignment: start;
-        for item in root.secondary: IconTile { item: item; }
+        for item in root.secondary: IconTile {
+            item: item;
+            tooltip-shown(title, subtitle, body) => { root.tooltip-shown(title, subtitle, body); }
+            tooltip-hidden => { root.tooltip-hidden(); }
+        }
     }
 }
 
@@ -828,6 +880,17 @@ export component AppWindow inherits Window {
     in property <string> gold-max-label: "";
     in property <string> gold-min-label: "";
     in property <string> gold-final-label: "";
+    // Plan semanal y notas de parche (v0.15), en Progreso.
+    in property <[string]> learning-lines;
+    in property <string> learning-recommendation: "";
+    in property <bool> show-patch-notes: false;
+    in property <string> patch-notes-title: "";
+    in property <[string]> patch-notes-lines;
+    in property <string> patch-notes-note: "";
+    // Tooltip flotante de objeto/runa/hechizo (v0.15).
+    in-out property <string> tooltip-title: "";
+    in-out property <string> tooltip-subtitle: "";
+    in-out property <string> tooltip-body: "";
     in property <string> meta-role-label: "Jungla";
     in property <string> meta-note: "";
     in property <[string]> meta-lines;
@@ -934,6 +997,9 @@ export component AppWindow inherits Window {
     callback export-backup-clicked();
     callback import-backup-clicked();
     callback copy-diagnostics-clicked();
+    callback dismiss-patch-notes-clicked();
+    callback icon-tooltip-shown(string, string, string);
+    callback icon-tooltip-hidden();
 
     // La escala vive en Theme (la usan todos los componentes); la
     // ventana la expone para que Rust la fije al arrancar y al
@@ -1294,12 +1360,22 @@ export component AppWindow inherits Window {
                                                 ? "Elige campeón en selección o usa el modo Manual."
                                                 : "Abre League of Legends o usa el modo Manual.";
                                         }
-                                        if root.rune-items.length > 0: RuneRows { primary: root.rune-primary-items; secondary: root.rune-secondary-items; }
+                                        if root.rune-items.length > 0: RuneRows {
+                                            primary: root.rune-primary-items;
+                                            secondary: root.rune-secondary-items;
+                                            tooltip-shown(title, subtitle, body) => { root.icon-tooltip-shown(title, subtitle, body); }
+                                            tooltip-hidden => { root.icon-tooltip-hidden(); }
+                                        }
                                         if root.rune-items.length > 0: Divider { }
                                         if root.rune-items.length > 0: HorizontalLayout {
                                             spacing: 24px;
                                             alignment: start;
-                                            ItemGroup { title: "HECHIZOS"; items: root.spell-items; }
+                                            ItemGroup {
+                                                title: "HECHIZOS";
+                                                items: root.spell-items;
+                                                tooltip-shown(title, subtitle, body) => { root.icon-tooltip-shown(title, subtitle, body); }
+                                                tooltip-hidden => { root.icon-tooltip-hidden(); }
+                                            }
                                             VerticalLayout {
                                                 spacing: 8px;
                                                 Label { text: "HABILIDADES"; }
@@ -1317,18 +1393,37 @@ export component AppWindow inherits Window {
                                             }
                                         }
                                         if root.rune-items.length > 0: Divider { }
-                                        if root.rune-items.length > 0: ItemGroup { title: "INICIO"; items: root.starter-items; }
-                                        if root.rune-items.length > 0: PurchaseSequence { items: root.purchase-items; }
+                                        if root.rune-items.length > 0: ItemGroup {
+                                                title: "INICIO";
+                                                items: root.starter-items;
+                                                tooltip-shown(title, subtitle, body) => { root.icon-tooltip-shown(title, subtitle, body); }
+                                                tooltip-hidden => { root.icon-tooltip-hidden(); }
+                                            }
+                                        if root.rune-items.length > 0: PurchaseSequence {
+                                            items: root.purchase-items;
+                                            tooltip-shown(title, subtitle, body) => { root.icon-tooltip-shown(title, subtitle, body); }
+                                            tooltip-hidden => { root.icon-tooltip-hidden(); }
+                                        }
                                         if root.component-lines.length > 0: Collapsible {
                                             title: "COMPONENTES Y VUELTAS A BASE";
                                             expanded <=> root.show-components;
-                                            if root.component-items.length > 0: ItemGroup { title: "COMPONENTES"; items: root.component-items; }
+                                            if root.component-items.length > 0: ItemGroup {
+                                                title: "COMPONENTES";
+                                                items: root.component-items;
+                                                tooltip-shown(title, subtitle, body) => { root.icon-tooltip-shown(title, subtitle, body); }
+                                                tooltip-hidden => { root.icon-tooltip-hidden(); }
+                                            }
                                             for line in root.component-lines: Caption {
                                                 text: line;
                                                 color: Theme.text-2;
                                             }
                                         }
-                                        if root.rune-items.length > 0: ItemGroup { title: "SITUACIONALES · OPCIONES"; items: root.situational-items; }
+                                        if root.rune-items.length > 0: ItemGroup {
+                                                title: "SITUACIONALES · OPCIONES";
+                                                items: root.situational-items;
+                                                tooltip-shown(title, subtitle, body) => { root.icon-tooltip-shown(title, subtitle, body); }
+                                                tooltip-hidden => { root.icon-tooltip-hidden(); }
+                                            }
                                     }
 
                                     if root.personal-text != "" || !root.has-api-key: Card {
@@ -1559,6 +1654,19 @@ export component AppWindow inherits Window {
                             }
 
 
+                            // Plan de aprendizaje semanal (v0.15): solo tus
+                            // datos, cada línea con su cifra y una
+                            // recomendación accionable.
+                            Card {
+                                SectionTitle { text: "Plan de la semana"; }
+                                for line in root.learning-lines: Muted { text: line; }
+                                if root.learning-recommendation != "": Body {
+                                    text: root.learning-recommendation;
+                                    color: Theme.teal;
+                                    font-weight: 700;
+                                }
+                            }
+
                             // Análisis postpartida profundo (v0.12).
                             Card {
                                 SectionTitle { text: "Análisis postpartida"; }
@@ -1689,6 +1797,28 @@ export component AppWindow inherits Window {
                                             }
                                         }
                                     }
+                                }
+                            }
+
+                            // Notas de parche de tu pool (v0.15): solo al
+                            // cambiar de parche y descartables.
+                            if root.show-patch-notes: Card {
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    SectionTitle {
+                                        text: root.patch-notes-title;
+                                        horizontal-stretch: 1;
+                                    }
+                                    SecondaryButton {
+                                        width: 110px;
+                                        height: 32px;
+                                        label: "Descartar";
+                                        clicked => { root.dismiss-patch-notes-clicked(); }
+                                    }
+                                }
+                                for line in root.patch-notes-lines: Muted { text: line; }
+                                if root.patch-notes-note != "": Caption {
+                                    text: root.patch-notes-note;
                                 }
                             }
 
@@ -2120,6 +2250,40 @@ export component AppWindow inherits Window {
                 stroke-width: 2px;
                 commands: "M 16 6 L 6 16 M 16 11 L 11 16";
             }
+        }
+    }
+
+    // Tooltip flotante (v0.15): aparece al pasar el ratón o tocar un
+    // objeto, runa o hechizo de la build. Abajo, lejos de Aplicar.
+    if root.tooltip-title != "": Rectangle {
+        width: min(340px, parent.width - 220px);
+        x: 204px;
+        y: parent.height - self.height - 18px;
+        background: #0a1a2ef2;
+        border-width: 1px;
+        border-color: Theme.gold;
+        border-radius: Theme.radius;
+        VerticalLayout {
+            padding: 14px;
+            spacing: 4px;
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: root.tooltip-title;
+                    color: Theme.gold-soft;
+                    font-size: Theme.fs-subtitle;
+                    font-weight: 800;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                }
+                if root.tooltip-subtitle != "": Caption {
+                    text: root.tooltip-subtitle;
+                    color: Theme.teal;
+                    font-weight: 700;
+                }
+            }
+            if root.tooltip-body != "": Muted { text: root.tooltip-body; }
         }
     }
 

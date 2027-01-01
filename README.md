@@ -216,6 +216,23 @@ fuentes— vive plegado a un clic. Diseño y decisiones en
   engage o CC duro, heurística etiquetada) y si algún campeón de tu
   pool en tu rol lo cubre.
 
+- **Aprendizaje, parche y tooltips (v0.15)**: en Progreso, tarjeta
+  **Plan de la semana** construida solo con tus datos —mejor y peor
+  campeón de tu pool con muestra, matchup que te cuesta, tendencia
+  entre semanas (CS/min, muertes, daño) y LP de 7 días— y **una**
+  recomendación accionable derivada de esas cifras; sin muestra
+  suficiente dice qué falta (partidas con tu pool o colector) en vez
+  de dar consejos genéricos. Al cambiar de parche aparece **Cambios
+  del parche para tu pool**, descartable: compara los datos estáticos
+  de Data Dragon del parche anterior contra el actual (versiones
+  concretas, con caché) y lista estadísticas base, descripciones de
+  habilidades y runas que cambiaron, y costes de los objetos de tu
+  build; sin datos del parche anterior lo dice sin inventar. Y en la
+  build, pasar el ratón o tocar un objeto, runa o hechizo muestra su
+  **tooltip** —nombre, coste o enfriamiento y descripción breve en
+  español desde Data Dragon (es_ES), con respaldo en inglés
+  etiquetado— en una tarjeta flotante que no tapa el botón Aplicar.
+
 ## Compilar en Windows
 
 Requisitos: [Rust](https://rustup.rs) estable. No hace falta nada más: la
@@ -352,7 +369,7 @@ Workspace de Cargo con dos crates:
 - `crates/core` (`rift-core`): lógica testeable sin interfaz — LCU, Data
   Dragon, cliente MCP de OP.GG con mapeador tolerante, cliente de la API
   oficial de Riot con limitador de ritmo, colector local con almacén
-  SQLite, sesión/LP/panel personal, meta de OP.GG, cliente Cargo de
+  SQLite, sesión/LP/panel personal, plan de aprendizaje, notas de parche, meta de OP.GG, cliente Cargo de
   Leaguepedia, comprobación de actualizaciones, caché, presets y ajustes. La recomendación es un tipo normalizado
   detrás del trait `RecommendationProvider`; el proveedor compuesto aplica
   la regla de fuente (local ≥ 500 manda, si no OP.GG) y devuelve la otra

@@ -8,7 +8,7 @@ use rift_core::coverage::{
     auto_collect_decision, coverage_report, pool_needs_neighbor_seeds, AutoCollectDecision,
     AutoCollectInputs, AUTO_COLLECT_INTERVAL_SECS, AUTO_COLLECT_RETRY_SECS,
 };
-use rift_core::datadragon::{cache_icon, DataDragon};
+use rift_core::datadragon::{cache_icon, DataDragon, Tooltip};
 use rift_core::diag::DiagLog;
 use rift_core::diagnostics::{build_diagnostics_report, DiagnosticsInput};
 use rift_core::draft::{
@@ -20,12 +20,14 @@ use rift_core::leaguepedia::{
     aggregate_pro_stats, build_pro_recommendation, LeaguepediaClient, ProCache, ProChampionStats,
     LEAGUEPEDIA_ATTRIBUTION,
 };
+use rift_core::learning::learning_plan;
 use rift_core::matchup::matchup_detail;
 use rift_core::meta::LaneMeta;
 use rift_core::model::{
     patch_of_version, ranked_gate, ChampSelectState, ChampionRef, DraftPhase, QueueInfo,
     RankedGate, RankedMode, Recommendation, Role,
 };
+use rift_core::patchnotes::{load_patch_snapshots, patch_notes, PatchSnapshot};
 use rift_core::postgame::{
     bracket_comparison_lines, format_gold, PostGameAnalysis, MIN_BRACKET_SAMPLE,
 };
@@ -191,6 +193,11 @@ struct AppState {
     pro_status: String,
     pro_rec: Option<Recommendation>,
     pro_fetch_key: Option<(i64, Role)>,
+    /// Fotos de Data Dragon del parche actual y el anterior (v0.15)
+    /// para las notas de parche de tu pool, y nota si no se pudieron
+    /// cargar.
+    patch_snapshots: Option<(PatchSnapshot, Option<PatchSnapshot>)>,
+    patch_notes_note: String,
     /// Enlace a la release nueva si hay aviso de actualización (v0.11).
     update_url: Option<String>,
     /// Release nueva completa (v0.13): asset verificado para el
@@ -322,6 +329,8 @@ struct IconPayload {
     path: Option<PathBuf>,
     /// Número de paso en la secuencia de compra ("" si no es un paso).
     step: String,
+    /// Tooltip de objeto/runa/hechizo (v0.15), si Data Dragon lo da.
+    tooltip: Option<Tooltip>,
 }
 
 #[derive(Clone)]
@@ -388,11 +397,30 @@ fn icon_items(payloads: &[IconPayload]) -> ModelRc<IconItem> {
                 },
                 None => (Image::default(), false),
             };
+            let tooltip = payload.tooltip.as_ref();
             IconItem {
                 icon,
                 label: SharedString::from(payload.label.as_str()),
                 has_icon,
                 step: SharedString::from(payload.step.as_str()),
+                tooltip_title: SharedString::from(
+                    tooltip.map(|t| t.title.as_str()).unwrap_or_default(),
+                ),
+                tooltip_subtitle: SharedString::from(
+                    tooltip
+                        .map(|t| {
+                            if t.spanish || t.subtitle.is_empty() {
+                                t.subtitle.clone()
+                            } else {
+                                format!("{} · en inglés", t.subtitle)
+                            }
+                        })
+                        .unwrap_or_default()
+                        .as_str(),
+                ),
+                tooltip_body: SharedString::from(
+                    tooltip.map(|t| t.body.as_str()).unwrap_or_default(),
+                ),
             }
         })
         .collect();
@@ -405,6 +433,16 @@ async fn icon_payload(
     file_name: String,
     label: String,
 ) -> IconPayload {
+    icon_payload_with_tooltip(cache_dir, url, file_name, label, None).await
+}
+
+async fn icon_payload_with_tooltip(
+    cache_dir: &Path,
+    url: Option<String>,
+    file_name: String,
+    label: String,
+    tooltip: Option<Tooltip>,
+) -> IconPayload {
     let path = match url {
         Some(url) => cache_icon(cache_dir, &url, &file_name).await,
         None => None,
@@ -413,6 +451,7 @@ async fn icon_payload(
         label,
         path,
         step: String::new(),
+        tooltip,
     }
 }
 
@@ -454,11 +493,12 @@ async fn build_payload(
             label
         };
         runes.push(
-            icon_payload(
+            icon_payload_with_tooltip(
                 cache_dir,
                 dd.rune_icon_url(*id),
                 format!("rune-{id}.png"),
                 label,
+                dd.rune_tooltip(*id),
             )
             .await,
         );
@@ -468,11 +508,12 @@ async fn build_payload(
     for id in &rec.spell_ids {
         let label = dd.spell_name(*id).unwrap_or("Hechizo").to_string();
         spells.push(
-            icon_payload(
+            icon_payload_with_tooltip(
                 cache_dir,
                 dd.spell_icon_url(*id),
                 format!("spell-{id}.png"),
                 label,
+                dd.spell_tooltip(*id),
             )
             .await,
         );
@@ -490,11 +531,12 @@ async fn build_payload(
         for id in ids {
             let label = dd.item_name(*id).unwrap_or("Objeto").to_string();
             payloads.push(
-                icon_payload(
+                icon_payload_with_tooltip(
                     cache_dir,
                     Some(dd.item_icon_url(*id)),
                     format!("item-{id}.png"),
                     label,
+                    dd.item_tooltip(*id),
                 )
                 .await,
             );
@@ -525,11 +567,12 @@ async fn build_payload(
             step.gold_total
         );
         components.push(
-            icon_payload(
+            icon_payload_with_tooltip(
                 cache_dir,
                 Some(dd.item_icon_url(step.item_id)),
                 format!("item-{}.png", step.item_id),
                 label,
+                dd.item_tooltip(step.item_id),
             )
             .await,
         );
@@ -1380,6 +1423,161 @@ fn update_guardrail(ctx: &AppCtx) {
     }
 }
 
+/// Pinta el plan de aprendizaje semanal (v0.15) desde tus datos
+/// locales: partidas, pool, LP y muestra del colector.
+fn paint_learning_plan(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
+    let (lines, recommendation) = {
+        let guard = ctx.state.lock().unwrap();
+        let mode = guard.session_mode;
+        let collector_sample = match (&guard.store, &guard.dd) {
+            (Some(store), Some(dd)) => match patch_of_version(&dd.version) {
+                Some(patch) => guard
+                    .settings
+                    .pool
+                    .iter()
+                    .map(|entry| {
+                        store.observation_count(entry.champion_id, entry.role, mode, &patch)
+                    })
+                    .sum(),
+                None => 0,
+            },
+            _ => 0,
+        };
+        let plan = learning_plan(
+            &guard.personal_matches,
+            &guard.settings.pool,
+            &guard.snapshots,
+            mode,
+            collector_sample,
+            rift_core::model::now_unix() as i64,
+        );
+        (plan.lines, plan.recommendation)
+    };
+    let _ = weak.upgrade_in_event_loop(move |ui| {
+        ui.set_learning_lines(ModelRc::new(VecModel::from(
+            lines
+                .iter()
+                .map(|line| SharedString::from(line.as_str()))
+                .collect::<Vec<_>>(),
+        )));
+        ui.set_learning_recommendation(SharedString::from(recommendation.as_str()));
+    });
+}
+
+/// Pinta las notas de parche de tu pool (v0.15): solo si el parche
+/// cambió y no las descartaste para este parche.
+fn paint_patch_notes(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
+    let (show, title, lines, note) = {
+        let guard = ctx.state.lock().unwrap();
+        match &guard.patch_snapshots {
+            None => (false, String::new(), Vec::new(), String::new()),
+            Some((current, previous)) => {
+                if guard.settings.dismissed_patch_notes == current.patch {
+                    (false, String::new(), Vec::new(), String::new())
+                } else {
+                    let pool_ids: Vec<i64> = guard
+                        .settings
+                        .pool
+                        .iter()
+                        .map(|entry| entry.champion_id)
+                        .collect();
+                    let (item_ids, rune_ids) = match &guard.recommendation {
+                        Some(rec) => (rec.all_item_ids(), rec.rune_ids.clone()),
+                        None => (Vec::new(), Vec::new()),
+                    };
+                    let title = format!("Cambios del parche {} para tu pool", current.patch);
+                    match previous {
+                        Some(previous) => {
+                            let lines =
+                                patch_notes(previous, current, &pool_ids, &item_ids, &rune_ids);
+                            let note = if lines.is_empty() {
+                                format!(
+                                    "Sin cambios en tu pool ni en tu build actual entre {} y {}.",
+                                    previous.patch, current.patch
+                                )
+                            } else if item_ids.is_empty() {
+                                "Objetos y runas se comparan cuando tengas una build recomendada."
+                                    .to_string()
+                            } else {
+                                String::new()
+                            };
+                            (true, title, lines, note)
+                        }
+                        None => (
+                            true,
+                            title,
+                            Vec::new(),
+                            if guard.patch_notes_note.is_empty() {
+                                "Sin datos del parche anterior (ni caché ni red): no se puede comparar."
+                                    .to_string()
+                            } else {
+                                guard.patch_notes_note.clone()
+                            },
+                        ),
+                    }
+                }
+            }
+        }
+    };
+    let _ = weak.upgrade_in_event_loop(move |ui| {
+        ui.set_show_patch_notes(show);
+        ui.set_patch_notes_title(SharedString::from(title.as_str()));
+        ui.set_patch_notes_lines(ModelRc::new(VecModel::from(
+            lines
+                .iter()
+                .map(|line| SharedString::from(line.as_str()))
+                .collect::<Vec<_>>(),
+        )));
+        ui.set_patch_notes_note(SharedString::from(note.as_str()));
+    });
+}
+
+/// Descarga (con caché por versión) las fotos del parche actual y el
+/// anterior para tu pool y pinta las notas. En segundo plano: nunca
+/// bloquea la selección.
+fn ensure_patch_notes(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
+    let pool_keys: Vec<String> = {
+        let guard = ctx.state.lock().unwrap();
+        if guard.patch_snapshots.is_some() {
+            paint_patch_notes(ctx, weak);
+            return;
+        }
+        match &guard.dd {
+            Some(dd) => guard
+                .settings
+                .pool
+                .iter()
+                .filter_map(|entry| dd.champion(entry.champion_id).map(|c| c.key.clone()))
+                .collect(),
+            None => return,
+        }
+    };
+    let ctx = ctx.clone();
+    let weak = weak.clone();
+    ctx.handle.clone().spawn(async move {
+        match load_patch_snapshots(&ctx.paths.cache_dir, &pool_keys).await {
+            Ok(snapshots) => {
+                ctx.log.log(&format!(
+                    "notas de parche: foto {} contra {}",
+                    snapshots.0.patch,
+                    snapshots
+                        .1
+                        .as_ref()
+                        .map(|p| p.patch.as_str())
+                        .unwrap_or("sin anterior")
+                ));
+                ctx.state.lock().unwrap().patch_snapshots = Some(snapshots);
+            }
+            Err(e) => {
+                ctx.log.log(&format!("notas de parche no cargadas: {e}"));
+                ctx.state.lock().unwrap().patch_notes_note =
+                    format!("Sin datos del parche anterior: {e}");
+            }
+        }
+        paint_patch_notes(&ctx, &weak);
+    });
+}
+
 /// Pinta sesión de hoy, gráfica de LP y panel de pool desde el estado.
 fn paint_session(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
     let (day_start, day_end) = local_day_range();
@@ -1602,6 +1800,8 @@ fn paint_session(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
         ui.set_guardrail_alert(SharedString::from(guardrail_alert.as_str()));
     });
     paint_postgame_analysis(ctx, weak);
+    paint_learning_plan(ctx, weak);
+    paint_patch_notes(ctx, weak);
 }
 
 /// Etiqueta corta de una partida para el selector postpartida.
@@ -4090,6 +4290,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     paint_collector_status(&ctx, &weak);
                     maybe_auto_collect(&ctx, &weak);
                     ensure_meta(&ctx, &weak);
+                    ensure_patch_notes(&ctx, &weak);
                     ensure_pro_pool(&ctx, &weak);
                 }
                 Err(e) => {
@@ -4600,6 +4801,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 guard.session_mode = collector_mode_from_label(label.as_str());
             }
             paint_session(&ctx, &weak);
+        });
+    }
+
+    {
+        let ctx = ctx.clone();
+        let weak = ui.as_weak();
+        ui.on_dismiss_patch_notes_clicked(move || {
+            {
+                let mut guard = ctx.state.lock().unwrap();
+                if let Some((current, _)) = &guard.patch_snapshots {
+                    guard.settings.dismissed_patch_notes = current.patch.clone();
+                }
+            }
+            ctx.save_settings();
+            paint_patch_notes(&ctx, &weak);
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_icon_tooltip_shown(move |title, subtitle, body| {
+            let _ = weak.upgrade_in_event_loop(move |ui| {
+                ui.set_tooltip_title(title);
+                ui.set_tooltip_subtitle(subtitle);
+                ui.set_tooltip_body(body);
+            });
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_icon_tooltip_hidden(move || {
+            let _ = weak.upgrade_in_event_loop(move |ui| {
+                ui.set_tooltip_title(SharedString::default());
+                ui.set_tooltip_subtitle(SharedString::default());
+                ui.set_tooltip_body(SharedString::default());
+            });
         });
     }
     {
