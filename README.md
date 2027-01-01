@@ -118,6 +118,11 @@ cargo build --release -p rift-companion
 También puedes descargar el `.exe` que genera la CI de GitHub Actions
 (artefacto `rift-companion-windows`).
 
+El icono (cristal dorado sobre azul marino) va embebido en el `.exe` y es
+el que muestra la ventana en la barra de tareas. Se regenera con
+`python3 assets/make_icon.py` (requiere Pillow), que produce
+`assets/icon.svg`, `assets/icon.png` y `assets/icon.ico`.
+
 ## Uso
 
 1. Abre League of Legends y Rift Companion, en el orden que quieras.

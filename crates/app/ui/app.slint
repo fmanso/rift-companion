@@ -167,6 +167,7 @@ component GoldButton inherits Rectangle {
 
     Text {
         text: root.label;
+        overflow: elide;
         color: #0a1428;
         font-size: 16px;
         font-weight: 800;
@@ -193,6 +194,7 @@ component GhostButton inherits Rectangle {
 
     Text {
         text: root.label;
+        overflow: elide;
         color: #0ac8b9;
         font-size: 13px;
         font-weight: 700;
@@ -273,10 +275,12 @@ component WindowButton inherits Rectangle {
 
 export component AppWindow inherits Window {
     title: "Rift Companion";
-    preferred-width: 1040px;
-    preferred-height: 760px;
-    min-width: 900px;
-    min-height: 620px;
+    // Icono de ventana: barra de tareas y Alt-Tab en Windows.
+    icon: @image-url("../../../assets/icon.png");
+    preferred-width: 1180px;
+    preferred-height: 800px;
+    min-width: 1020px;
+    min-height: 640px;
     // Sin barra de ventana de Windows: barra propia integrada, arrastre
     // con WindowMoveArea y redimensión por los bordes (winit).
     no-frame: true;
@@ -474,9 +478,10 @@ export component AppWindow inherits Window {
         // Columna izquierda: marca, conexión, selección manual, ajustes
         // de Riot y colector. Con scroll: ya no cabe todo a la vez.
         ScrollView {
-            width: 316px;
+            width: 340px;
+            horizontal-scrollbar-policy: always-off;
             VerticalLayout {
-            width: 300px;
+            width: 318px;
             spacing: 14px;
             alignment: start;
 
@@ -511,7 +516,7 @@ export component AppWindow inherits Window {
                             border-radius: 5px;
                             background: root.client-connected ? #0ac8b9 : #e05252;
                         }
-                        MutedText { text: root.connection-status; }
+                        MutedText { text: root.connection-status; horizontal-stretch: 1; }
                     }
                     if root.phase-label != "": MutedText { text: root.phase-label; }
                     if root.queue-label != "": MutedText { text: root.queue-label; }
@@ -524,6 +529,7 @@ export component AppWindow inherits Window {
                     spacing: 10px;
                     SectionTitle { text: "SELECCIÓN MANUAL"; }
                     CheckBox {
+                        min-width: 0px;
                         text: "Usar selección manual";
                         checked <=> root.manual-mode;
                         toggled => { root.manual-mode-changed(root.manual-mode); }
@@ -532,12 +538,14 @@ export component AppWindow inherits Window {
                         text: "Para probar sin entrar en selección, o si el cliente no detecta tu pick.";
                     }
                     ComboBox {
+                        min-width: 0px;
                         model: root.champion-names;
                         enabled: root.manual-mode;
                         current-value <=> root.selected-champion-name;
                         selected(value) => { root.champion-selected(value); }
                     }
                     ComboBox {
+                        min-width: 0px;
                         model: root.role-names;
                         enabled: root.manual-mode;
                         current-value <=> root.selected-role-name;
@@ -556,6 +564,7 @@ export component AppWindow inherits Window {
                     spacing: 8px;
                     SectionTitle { text: "APLICACIÓN"; }
                     CheckBox {
+                        min-width: 0px;
                         text: "Aplicar automáticamente";
                         checked <=> root.auto-apply;
                         toggled => { root.auto-apply-changed(root.auto-apply); }
@@ -577,17 +586,21 @@ export component AppWindow inherits Window {
                     HorizontalLayout {
                         spacing: 8px;
                         VerticalLayout {
+                            horizontal-stretch: 1;
                             spacing: 4px;
                             MutedText { text: "Derrotas seguidas"; }
                             LineEdit {
+                                min-width: 0px;
                                 text <=> root.guardrail-loss-input;
                                 placeholder-text: "0";
                             }
                         }
                         VerticalLayout {
+                            horizontal-stretch: 1;
                             spacing: 4px;
                             MutedText { text: "Partidas hoy"; }
                             LineEdit {
+                                min-width: 0px;
                                 text <=> root.guardrail-games-input;
                                 placeholder-text: "0";
                             }
@@ -616,12 +629,14 @@ export component AppWindow inherits Window {
                             : "Sin clave: la app funciona como siempre, sin tu capa personal ni colector.";
                     }
                     LineEdit {
+                        min-width: 0px;
                         placeholder-text: "Clave de Riot (RGAPI-…)";
                         input-type: password;
                         text <=> root.api-key-input;
                     }
                     MutedText { text: "Plataforma (se autodetecta del cliente al probar conexión):"; }
                     ComboBox {
+                        min-width: 0px;
                         model: root.platform-names;
                         current-value <=> root.selected-platform-name;
                         selected(value) => { root.platform-selected(value); }
@@ -630,6 +645,7 @@ export component AppWindow inherits Window {
                     HorizontalLayout {
                         spacing: 8px;
                         LineEdit {
+                            min-width: 0px;
                             horizontal-stretch: 1;
                             placeholder-text: "Nombre";
                             text <=> root.riot-id-name;
@@ -671,6 +687,7 @@ export component AppWindow inherits Window {
                     }
                     MutedText { text: "Tu pool, un campeón por línea (Campeón Rol):"; }
                     TextEdit {
+                        min-width: 0px;
                         height: 96px;
                         text <=> root.pool-text;
                     }
@@ -686,6 +703,7 @@ export component AppWindow inherits Window {
                     HorizontalLayout {
                         spacing: 8px;
                         ComboBox {
+                            min-width: 0px;
                             horizontal-stretch: 1;
                             model: root.tier-names;
                             current-value <=> root.selected-tier-name;
@@ -699,6 +717,7 @@ export component AppWindow inherits Window {
                         }
                     }
                     ComboBox {
+                        min-width: 0px;
                         model: root.collector-mode-names;
                         current-value <=> root.selected-collector-mode-name;
                         selected(value) => { root.collector-mode-selected(value); }
@@ -739,8 +758,11 @@ export component AppWindow inherits Window {
             }
         }
 
-        // Columna derecha: campeón y recomendación.
+        // Columna derecha: campeón y recomendación. Es la que encoge al
+        // redimensionar (min-width 0), el sidebar conserva su ancho.
         VerticalLayout {
+            horizontal-stretch: 1;
+            min-width: 0px;
             spacing: 14px;
 
             Card {
