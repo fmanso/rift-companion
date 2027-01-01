@@ -3,6 +3,7 @@
 use rift_core::backup::{apply_pending_restore, export_backup, stage_restore};
 use rift_core::cache::RecommendationCache;
 use rift_core::collector::{neighboring_brackets, Collector, CollectorConfig, CollectorProgress};
+use rift_core::components::component_route;
 use rift_core::coverage::{
     auto_collect_decision, coverage_report, pool_needs_neighbor_seeds, AutoCollectDecision,
     AutoCollectInputs, AUTO_COLLECT_INTERVAL_SECS, AUTO_COLLECT_RETRY_SECS,
@@ -11,13 +12,15 @@ use rift_core::datadragon::{cache_icon, DataDragon};
 use rift_core::diag::DiagLog;
 use rift_core::diagnostics::{build_diagnostics_report, DiagnosticsInput};
 use rift_core::draft::{
-    analyze_composition, rank_pool_picks, suggest_bans, MatchupEvidence, PoolChampionData,
+    analyze_composition, composition_gap, rank_pool_picks, suggest_bans, MatchupEvidence,
+    PoolChampionData,
 };
 use rift_core::lcu::LcuClient;
 use rift_core::leaguepedia::{
     aggregate_pro_stats, build_pro_recommendation, LeaguepediaClient, ProCache, ProChampionStats,
     LEAGUEPEDIA_ATTRIBUTION,
 };
+use rift_core::matchup::matchup_detail;
 use rift_core::meta::LaneMeta;
 use rift_core::model::{
     patch_of_version, ranked_gate, ChampSelectState, ChampionRef, DraftPhase, QueueInfo,
@@ -343,6 +346,8 @@ struct RecommendationPayload {
     spells: Vec<IconPayload>,
     starter: Vec<IconPayload>,
     purchase: Vec<IconPayload>,
+    components: Vec<IconPayload>,
+    component_lines: Vec<String>,
     situational: Vec<IconPayload>,
     weak_counters: Vec<MatchupPayload>,
     strong_counters: Vec<MatchupPayload>,
@@ -504,6 +509,32 @@ async fn build_payload(
     }
     let situational = item_payloads.next().unwrap_or_default();
 
+    // Ruta de componentes (v0.14) de la build mostrada: precios y
+    // componentes desde Data Dragon, escenarios de vuelta a base.
+    let route = component_route(rec, |id| dd.item_info(id));
+    let component_lines = route.lines_es(|id| {
+        dd.item_name(id)
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("Objeto {id}"))
+    });
+    let mut components = Vec::new();
+    for step in &route.components {
+        let label = format!(
+            "{} · {} g",
+            dd.item_name(step.item_id).unwrap_or("Objeto"),
+            step.gold_total
+        );
+        components.push(
+            icon_payload(
+                cache_dir,
+                Some(dd.item_icon_url(step.item_id)),
+                format!("item-{}.png", step.item_id),
+                label,
+            )
+            .await,
+        );
+    }
+
     let winrate_label = match (rec.win_rate, rec.sample_size) {
         (Some(rate), Some(sample)) => format!("{:.1}% WR · {sample} partidas", rate * 100.0),
         (Some(rate), None) => format!("{:.1}% WR", rate * 100.0),
@@ -601,6 +632,8 @@ async fn build_payload(
         spells,
         starter,
         purchase,
+        components,
+        component_lines,
         situational,
         weak_counters,
         strong_counters,
@@ -635,6 +668,14 @@ fn apply_payload(ui: &AppWindow, payload: RecommendationPayload) {
     ui.set_spell_items(icon_items(&payload.spells));
     ui.set_starter_items(icon_items(&payload.starter));
     ui.set_purchase_items(icon_items(&payload.purchase));
+    ui.set_component_items(icon_items(&payload.components));
+    ui.set_component_lines(ModelRc::new(VecModel::from(
+        payload
+            .component_lines
+            .iter()
+            .map(|line| SharedString::from(line.as_str()))
+            .collect::<Vec<_>>(),
+    )));
     ui.set_situational_items(icon_items(&payload.situational));
     ui.set_weak_counters(matchup_items(&payload.weak_counters));
     ui.set_strong_counters(matchup_items(&payload.strong_counters));
@@ -707,6 +748,130 @@ fn paint_source_block(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
         ui.set_has_contrast(has_contrast);
         ui.set_contrast_text(SharedString::from(contrast_text.as_str()));
         ui.set_contrast_button_label(SharedString::from(button_label.as_str()));
+    });
+}
+
+/// IDs del bloque «Componentes» para aplicar esta build (v0.14),
+/// desde Data Dragon. Sin datos de precios, lista vacía y el item
+/// set queda como siempre.
+fn component_block_ids(ctx: &AppCtx, rec: &Recommendation) -> Vec<i64> {
+    let dd = {
+        let guard = ctx.state.lock().unwrap();
+        guard.dd.clone()
+    };
+    match dd {
+        Some(dd) => component_route(rec, |id| dd.item_info(id)).block_item_ids(),
+        None => Vec::new(),
+    }
+}
+
+/// Pinta el matchup en detalle contra el rival de línea (v0.14).
+/// Solo en selección ranked con rival conocido y recomendación:
+/// fuera de ahí la tarjeta no ocupa sitio. Evidencias etiquetadas
+/// sin mezclar: agregado local del cruce, counter de OP.GG y tu
+/// historial personal contra ese campeón.
+fn paint_matchup(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
+    let snapshot = {
+        let guard = ctx.state.lock().unwrap();
+        if guard.phase != "ChampSelect" || guard.blocked_message.is_some() || guard.manual_mode {
+            None
+        } else {
+            match (
+                guard.dd.clone(),
+                guard.recommendation.clone(),
+                guard.enemy_lane_champion_id,
+            ) {
+                (Some(dd), Some(rec), Some(enemy_id)) => Some((
+                    dd,
+                    rec,
+                    enemy_id,
+                    guard.bundle.clone(),
+                    guard.store.clone(),
+                    guard.personal_matches.clone(),
+                )),
+                _ => None,
+            }
+        }
+    };
+    let Some((dd, rec, enemy_id, bundle, store, matches)) = snapshot else {
+        let _ = weak.upgrade_in_event_loop(|ui| {
+            ui.set_has_matchup(false);
+            ui.set_matchup_title(SharedString::from(""));
+            ui.set_matchup_headline(SharedString::from(""));
+            ui.set_matchup_lines(ModelRc::new(VecModel::<SharedString>::default()));
+        });
+        return;
+    };
+    let enemy_name = dd
+        .champion(enemy_id)
+        .map(|champion| champion.name.clone())
+        .unwrap_or_else(|| format!("Campeón {enemy_id}"));
+    let local = match (&store, patch_of_version(&dd.version)) {
+        (Some(store), Some(patch)) => {
+            store.matchup_aggregate(rec.champion_id, rec.role, rec.mode, &patch, enemy_id)
+        }
+        _ => Default::default(),
+    };
+    let opgg_counter = bundle.as_ref().and_then(|bundle| {
+        std::iter::once(&bundle.main)
+            .chain(bundle.contrast.iter())
+            .filter(|candidate| !candidate.source.is_local())
+            .flat_map(|candidate| {
+                candidate
+                    .weak_counters
+                    .iter()
+                    .chain(candidate.strong_counters.iter())
+            })
+            .find(|counter| counter.champion_id == enemy_id)
+            .cloned()
+    });
+    let personal_games: Vec<&PersonalMatch> = matches
+        .iter()
+        .filter(|game| {
+            game.mode == rec.mode
+                && game.champion_id == rec.champion_id
+                && game.role == rec.role
+                && game.enemy_champion_id == Some(enemy_id)
+        })
+        .collect();
+    let personal = (!personal_games.is_empty()).then(|| {
+        (
+            personal_games.len() as u64,
+            personal_games.iter().filter(|game| game.win).count() as u64,
+        )
+    });
+    let detail = matchup_detail(
+        &enemy_name,
+        &local,
+        opgg_counter.as_ref(),
+        personal,
+        |id| {
+            dd.rune_name(id)
+                .map(str::to_string)
+                .unwrap_or_else(|| shard_label(id).to_string())
+        },
+        |id| {
+            dd.item_name(id)
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("Objeto {id}"))
+        },
+    );
+    let title = format!("Tu línea · {} vs {}", rec.champion_name, enemy_name);
+    let headline = detail.headline;
+    let lines: Vec<SharedString> = detail
+        .lines
+        .iter()
+        .map(|line| SharedString::from(line.as_str()))
+        .collect();
+    let _ = weak.upgrade_in_event_loop(move |ui| {
+        if ui.get_unsupported_mode() {
+            ui.set_has_matchup(false);
+            return;
+        }
+        ui.set_has_matchup(true);
+        ui.set_matchup_title(SharedString::from(title.as_str()));
+        ui.set_matchup_headline(SharedString::from(headline.as_str()));
+        ui.set_matchup_lines(ModelRc::new(VecModel::from(lines)));
     });
 }
 
@@ -833,6 +998,7 @@ fn rebuild_variants(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
             }
         });
         paint_source_block(&ctx2, &weak2);
+        paint_matchup(&ctx2, &weak2);
         maybe_auto_apply(&ctx2, &weak2);
     });
 }
@@ -2991,6 +3157,31 @@ fn refresh_draft(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
             &ally_comp,
             enemy_lane_name.as_deref(),
         );
+        // Hueco principal de tu equipo (v0.14), incluyendo tu pick
+        // si ya elegiste; candidatos: tu pool en tu rol, sin lo ya
+        // baneado o elegido.
+        let ally_all_ids: Vec<i64> = draft
+            .ally_picks
+            .iter()
+            .map(|pick| pick.champion_id)
+            .collect();
+        let ally_all_comp = analyze_composition(&ally_all_ids, profile_of);
+        let gap_pool: Vec<(i64, String, Option<rift_core::datadragon::ChampionProfile>)> =
+            pool_data
+                .iter()
+                .filter(|entry| {
+                    entry.role == draft.local_role && !excluded.contains(&entry.champion_id)
+                })
+                .map(|entry| {
+                    (
+                        entry.champion_id,
+                        entry.champion_name.clone(),
+                        entry.profile.clone(),
+                    )
+                })
+                .collect();
+        let gap_line =
+            composition_gap(&ally_all_ids, &ally_all_comp, &gap_pool).unwrap_or_default();
 
         let draft_note = if pool.is_empty() {
             "Define tu pool en «Colector local» para recibir sugerencias de baneo y ranking de pick."
@@ -3053,6 +3244,7 @@ fn refresh_draft(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
             ui.set_show_draft(true);
             ui.set_draft_phase_label(SharedString::from(phase_label.as_str()));
             ui.set_draft_note(SharedString::from(draft_note.as_str()));
+            ui.set_draft_gap_line(SharedString::from(gap_line.as_str()));
             ui.set_ban_suggestions(matchup_items(&ban_payloads));
             ui.set_pick_ranking(ModelRc::new(VecModel::from(ranking_lines)));
             ui.set_comp_ally_text(SharedString::from(comp_ally.as_str()));
@@ -3114,6 +3306,7 @@ fn maybe_auto_apply(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
         rec.mode.label_es(),
         rec.source.label_es()
     ));
+    let component_ids = component_block_ids(ctx, &rec);
     let ctx = ctx.clone();
     let weak = weak.clone();
     let _ = weak.upgrade_in_event_loop(|ui| ui.set_busy(true));
@@ -3121,7 +3314,10 @@ fn maybe_auto_apply(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
         let message = match LcuClient::connect() {
             Ok(client) => format!(
                 "Aplicado automáticamente ({variant_title}): {}",
-                client.apply(&rec).await.summary_es()
+                client
+                    .apply_with_components(&rec, &component_ids)
+                    .await
+                    .summary_es()
             ),
             Err(e) => format!("Auto-aplicar no pudo conectar con el cliente: {e}"),
         };
@@ -3982,6 +4178,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             let _ = weak.upgrade_in_event_loop(|ui| {
                                 ui.set_show_draft(false);
                                 ui.set_draft_phase_label(SharedString::from(""));
+                                ui.set_draft_gap_line(SharedString::from(""));
+                                ui.set_has_matchup(false);
                             });
                         }
                         previous_phase = champ_select.phase.clone();
@@ -4120,6 +4318,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 ui.set_unsupported_mode(false);
                                 ui.set_show_draft(false);
                                 ui.set_draft_phase_label(SharedString::from(""));
+                                ui.set_draft_gap_line(SharedString::from(""));
+                                ui.set_has_matchup(false);
                                 ui.set_enemy_picks(ModelRc::new(
                                     VecModel::<SharedString>::default(),
                                 ));
@@ -4267,6 +4467,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 rec.mode.label_es(),
                 rec.source.label_es()
             ));
+            let component_ids = component_block_ids(&ctx, &rec);
             let weak = weak.clone();
             let log = ctx.log.clone();
             let _ = weak.upgrade_in_event_loop(|ui| ui.set_busy(true));
@@ -4274,7 +4475,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let message = match LcuClient::connect() {
                     Ok(client) => format!(
                         "Aplicada ({variant_title}): {}",
-                        client.apply(&rec).await.summary_es()
+                        client
+                            .apply_with_components(&rec, &component_ids)
+                            .await
+                            .summary_es()
                     ),
                     Err(e) => format!("No se pudo conectar con el cliente: {e}"),
                 };

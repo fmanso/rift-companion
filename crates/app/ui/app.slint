@@ -741,6 +741,8 @@ export component AppWindow inherits Window {
     property <bool> show-source-detail: false;
     property <bool> show-draft-detail: false;
     property <bool> show-synergies: false;
+    property <bool> show-matchup-detail: false;
+    property <bool> show-components: false;
     property <bool> show-skill-sequence: false;
     property <bool> show-postgame-detail: false;
 
@@ -856,6 +858,17 @@ export component AppWindow inherits Window {
     in property <bool> show-draft: false;
     in property <string> draft-phase-label: "";
     in property <string> draft-note: "";
+    // Hueco principal de tu composición (v0.14), una línea.
+    in property <string> draft-gap-line: "";
+    // Matchup en detalle contra el rival de línea (v0.14): solo
+    // ocupa sitio cuando el rival ya se conoce.
+    in property <bool> has-matchup: false;
+    in property <string> matchup-title: "";
+    in property <string> matchup-headline: "";
+    in property <[string]> matchup-lines;
+    // Ruta de componentes por vueltas a base (v0.14).
+    in property <[string]> component-lines;
+    in property <[IconItem]> component-items;
     in property <[MatchupItem]> ban-suggestions;
     in property <[string]> pick-ranking;
     in property <string> comp-ally-text: "";
@@ -1306,6 +1319,15 @@ export component AppWindow inherits Window {
                                         if root.rune-items.length > 0: Divider { }
                                         if root.rune-items.length > 0: ItemGroup { title: "INICIO"; items: root.starter-items; }
                                         if root.rune-items.length > 0: PurchaseSequence { items: root.purchase-items; }
+                                        if root.component-lines.length > 0: Collapsible {
+                                            title: "COMPONENTES Y VUELTAS A BASE";
+                                            expanded <=> root.show-components;
+                                            if root.component-items.length > 0: ItemGroup { title: "COMPONENTES"; items: root.component-items; }
+                                            for line in root.component-lines: Caption {
+                                                text: line;
+                                                color: Theme.text-2;
+                                            }
+                                        }
                                         if root.rune-items.length > 0: ItemGroup { title: "SITUACIONALES · OPCIONES"; items: root.situational-items; }
                                     }
 
@@ -1352,6 +1374,11 @@ export component AppWindow inherits Window {
                                             text: "Draft" + (root.draft-phase-label != "" ? " · " + root.draft-phase-label : "");
                                         }
                                         if root.draft-note != "": Caption { text: root.draft-note; }
+                                        if root.draft-gap-line != "": Body {
+                                            text: root.draft-gap-line;
+                                            color: Theme.warning;
+                                            font-weight: 700;
+                                        }
                                         MatchupList { title: "BANEOS SUGERIDOS"; items: root.ban-suggestions; }
                                         if root.enemy-picks.length > 0: VerticalLayout {
                                             spacing: 6px;
@@ -1371,6 +1398,25 @@ export component AppWindow inherits Window {
                                             Divider { }
                                             Caption { text: "Tu equipo: " + root.comp-ally-text; }
                                             Caption { text: "Rival: " + root.comp-enemy-text; }
+                                        }
+                                    }
+
+                                    if root.has-matchup: Card {
+                                        SectionTitle { text: root.matchup-title; }
+                                        Text {
+                                            text: root.matchup-headline;
+                                            color: Theme.teal;
+                                            font-size: Theme.fs-subtitle;
+                                            font-weight: 800;
+                                            wrap: word-wrap;
+                                        }
+                                        if root.matchup-lines.length > 0: Collapsible {
+                                            title: "DETALLE DEL CRUCE";
+                                            expanded <=> root.show-matchup-detail;
+                                            for line in root.matchup-lines: Caption {
+                                                text: line;
+                                                color: Theme.text-2;
+                                            }
                                         }
                                     }
 

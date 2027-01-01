@@ -195,6 +195,26 @@ fuentes— vive plegado a un clic. Diseño y decisiones en
   diagnóstico**, un resumen sin claves ni contraseñas para pegarlo al
   pedir ayuda. Y en Preferencias, **tamaño de letra** 100 % / 110 % /
   125 % para toda la interfaz, guardado entre sesiones.
+- **Profundidad de draft y matchup (v0.14)**: en selección ranked, en
+  cuanto se conoce tu rival de línea aparece la tarjeta **Tu línea**
+  con el winrate del cruce y su muestra —local si el colector tiene
+  n≥30 en ese cruce, si no el counter de OP.GG, siempre etiquetado y
+  sin mezclar fuentes— y un detalle plegable con la diferencia media
+  de oro/CS/XP al minuto 15 en tu bracket (desde las timelines del
+  colector, solo con n≥10), qué página de runas y qué primer objeto
+  rinden mejor en ese cruce según los agregados locales (con su n y
+  shrinkage; sin muestra suficiente no se propone nada) y tu
+  historial personal contra ese campeón. Sin rival visible la tarjeta
+  no ocupa sitio. La build gana **Componentes y vueltas a base**
+  (plegado): componentes del primer objeto y de las botas con precios
+  de Data Dragon, qué comprar al volver con 450/900/1300 de oro, qué
+  priorizar por detrás (defensivo temprano) o por delante; el item
+  set aplicado lleva un único bloque **Componentes** tras Inicio —no
+  uno por vuelta, para no liar la tienda— con esos componentes en
+  orden de prioridad. Y el asistente de draft añade una línea con el
+  **hueco principal de tu equipo** (frontline, daño mágico/físico,
+  engage o CC duro, heurística etiquetada) y si algún campeón de tu
+  pool en tu rol lo cubre.
 
 ## Compilar en Windows
 

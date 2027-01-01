@@ -243,6 +243,19 @@ impl LcuClient {
     /// Aplica runas, hechizos e item set, informando de cada parte.
     /// Nunca borra páginas ni sets del usuario.
     pub async fn apply(&self, rec: &Recommendation) -> ApplyReport {
+        self.apply_with_components(rec, &[]).await
+    }
+
+    /// Como `apply`, con bloque «Componentes» en el item set
+    /// (v0.14): los componentes del primer objeto y de las botas en
+    /// orden de prioridad, para las primeras vueltas a base. Un solo
+    /// bloque, no uno por vuelta: la tienda ya muestra el resto de
+    /// bloques en orden y más bloques liarían la lectura.
+    pub async fn apply_with_components(
+        &self,
+        rec: &Recommendation,
+        component_item_ids: &[i64],
+    ) -> ApplyReport {
         let mut report = ApplyReport::default();
 
         match self.apply_rune_page(rec).await {
@@ -253,7 +266,7 @@ impl LcuClient {
             Ok(message) => report.push_ok("Hechizos", message),
             Err(e) => report.push_err("Hechizos", e.to_string()),
         }
-        match self.apply_item_set(rec).await {
+        match self.apply_item_set(rec, component_item_ids).await {
             Ok(message) => report.push_ok("Objetos", message),
             Err(e) => report.push_err("Objetos", e.to_string()),
         }
@@ -316,7 +329,11 @@ impl LcuClient {
         Ok("hechizos aplicados".into())
     }
 
-    async fn apply_item_set(&self, rec: &Recommendation) -> CoreResult<String> {
+    async fn apply_item_set(
+        &self,
+        rec: &Recommendation,
+        component_item_ids: &[i64],
+    ) -> CoreResult<String> {
         let summoner = self
             .request(
                 reqwest::Method::GET,
@@ -347,7 +364,7 @@ impl LcuClient {
                 ))
             })?;
 
-        let merged = merge_item_sets(&current, rec);
+        let merged = merge_item_sets_with_components(&current, rec, component_item_ids);
         self.request(
             reqwest::Method::PUT,
             &format!("/lol-item-sets/v1/item-sets/{summoner_id}/sets"),
@@ -488,14 +505,38 @@ fn item_block(title: &str, item_ids: &[i64]) -> Value {
 }
 
 pub fn item_set_payload(rec: &Recommendation) -> Value {
+    item_set_payload_with_components(rec, &[])
+}
+
+/// Item set con bloque «Componentes» (v0.14) tras «Inicio»: los
+/// componentes del primer objeto y de las botas en orden de
+/// prioridad, para comprar en las primeras vueltas a base sin
+/// buscarlos en la tienda. Un solo bloque — no uno por vuelta —
+/// para no liar la lectura del resto de bloques. Los IDs que ya
+/// estén en Inicio o en la secuencia no se duplican.
+pub fn item_set_payload_with_components(rec: &Recommendation, component_item_ids: &[i64]) -> Value {
     // Bloques en orden de compra (Inicio → Primer objeto → Botas →
     // Núcleo → Situacionales): es lo que el usuario ve en la tienda,
     // y las botas ya no aparecen en último lugar.
-    let blocks: Vec<Value> = rec
+    let mut blocks: Vec<Value> = rec
         .purchase_blocks()
         .iter()
         .map(|block| item_block(block.title, &block.item_ids))
         .collect();
+    let sequence = rec.purchase_sequence();
+    let components: Vec<i64> = component_item_ids
+        .iter()
+        .copied()
+        .filter(|id| !rec.starter_item_ids.contains(id) && !sequence.contains(id))
+        .collect();
+    if !components.is_empty() {
+        let at = if rec.starter_item_ids.is_empty() {
+            0
+        } else {
+            1
+        };
+        blocks.insert(at, item_block("Componentes", &components));
+    }
     json!({
         "title": item_set_title(rec),
         "type": "custom",
@@ -512,6 +553,14 @@ pub fn item_set_payload(rec: &Recommendation) -> Value {
 /// Fusiona nuestro set con los existentes preservando intactos los del
 /// usuario; solo se sustituye un set anterior nuestro con el mismo título.
 pub fn merge_item_sets(current: &Value, rec: &Recommendation) -> Vec<Value> {
+    merge_item_sets_with_components(current, rec, &[])
+}
+
+pub fn merge_item_sets_with_components(
+    current: &Value,
+    rec: &Recommendation,
+    component_item_ids: &[i64],
+) -> Vec<Value> {
     let mut sets: Vec<Value> = current
         .get("itemSets")
         .and_then(Value::as_array)
@@ -526,7 +575,7 @@ pub fn merge_item_sets(current: &Value, rec: &Recommendation) -> Vec<Value> {
                 .collect()
         })
         .unwrap_or_default();
-    sets.push(item_set_payload(rec));
+    sets.push(item_set_payload_with_components(rec, component_item_ids));
     sets
 }
 
@@ -950,6 +999,29 @@ mod tests {
         );
         assert_eq!(blocks[1]["items"][0]["id"], json!("6655"));
         assert_eq!(blocks[2]["items"][0]["id"], json!("3020"));
+
+        // Con componentes (v0.14): un bloque tras Inicio, sin
+        // duplicar lo que ya está en Inicio o en la secuencia.
+        let payload = item_set_payload_with_components(&sample_rec(), &[3802, 1026, 1001, 6655]);
+        let blocks = payload["blocks"].as_array().unwrap();
+        let titles: Vec<&str> = blocks.iter().map(|b| b["type"].as_str().unwrap()).collect();
+        assert_eq!(
+            titles,
+            vec![
+                "Inicio",
+                "Componentes",
+                "Primer objeto",
+                "Botas",
+                "Situacionales"
+            ]
+        );
+        let component_ids: Vec<&str> = blocks[1]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(component_ids, vec!["3802", "1026", "1001"]);
     }
     #[test]
     fn managed_names_carry_champion_role_and_source_within_limit() {

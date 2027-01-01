@@ -8,6 +8,7 @@
 pub mod backup;
 pub mod cache;
 pub mod collector;
+pub mod components;
 pub mod coverage;
 pub mod datadragon;
 pub mod diag;
@@ -17,6 +18,7 @@ pub mod error;
 pub mod lcu;
 pub mod leaguepedia;
 pub mod lockfile;
+pub mod matchup;
 pub mod meta;
 pub mod model;
 pub mod opgg;

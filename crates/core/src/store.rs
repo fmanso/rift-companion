@@ -361,6 +361,33 @@ fn ensure_column(conn: &Connection, table: &str, column: &str, decl: &str) -> Co
     Ok(())
 }
 
+/// Agregados de un cruce concreto campeón+rol contra el rival de
+/// línea (v0.14), desde las observaciones del colector en un modo y
+/// parche. Las diferencias al 15 solo existen en observaciones con
+/// timeline (v0.14 en adelante): `lane_games` es su muestra propia,
+/// que puede ser menor que `games`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MatchupAggregate {
+    pub games: u64,
+    pub wins: u64,
+    pub lane_games: u64,
+    pub avg_gold_diff_15: Option<f64>,
+    pub avg_cs_diff_15: Option<f64>,
+    pub avg_xp_diff_15: Option<f64>,
+    /// Páginas de runas jugadas en este cruce.
+    pub rune_pages: Vec<CountedOption<RunePage>>,
+    /// Primer objeto completo comprado en este cruce (de timelines:
+    /// primer objeto del orden de compra que sigue en el inventario
+    /// final y no son botas).
+    pub first_items: Vec<CountedOption<i64>>,
+}
+
+impl MatchupAggregate {
+    pub fn win_rate(&self) -> Option<f64> {
+        (self.games > 0).then_some(self.wins as f64 / self.games as f64)
+    }
+}
+
 /// Una tanda del colector ya terminada, para cadencia automática,
 /// estado discreto y estimación de tandas restantes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -499,6 +526,11 @@ impl Store {
             ("observations", "damage_to_champions", "INTEGER"),
             ("observations", "duration_secs", "INTEGER"),
             ("observations", "gold_at_15", "INTEGER"),
+            // Migraciones v0.14: tú contra tu rival de línea al 15,
+            // para el matchup en detalle. NULL sin timeline.
+            ("observations", "lane_gold_diff_15", "INTEGER"),
+            ("observations", "lane_cs_diff_15", "INTEGER"),
+            ("observations", "lane_xp_diff_15", "INTEGER"),
             ("personal_matches", "patch", "TEXT"),
         ] {
             ensure_column(&conn, table, column, decl)?;
@@ -586,24 +618,41 @@ impl Store {
                 .filter(|id| *id != 0)
                 .collect();
             // Oro al 15 desde la timeline, si la hubo (comparación con
-            // tu bracket en el análisis postpartida).
-            let gold_at_15 = timeline.and_then(|timeline| {
-                let participant_id = timeline.participant_id_of(&participant.puuid)?;
-                timeline
-                    .frame_at_minute(15)
-                    .filter(|_| detail.game_duration_secs >= 15 * 60)
-                    .and_then(|frame| frame.participant(participant_id))
-                    .map(|frame| frame.total_gold)
+            // tu bracket en el análisis postpartida), y tú contra tu
+            // rival de línea al 15 (matchup en detalle, v0.14).
+            let frame_15 = timeline.and_then(|timeline| {
+                if detail.game_duration_secs < 15 * 60 {
+                    return None;
+                }
+                let mine_id = timeline.participant_id_of(&participant.puuid)?;
+                let frame = timeline.frame_at_minute(15)?;
+                let mine = frame.participant(mine_id)?.clone();
+                let rival = detail
+                    .lane_opponent(participant)
+                    .and_then(|opponent| timeline.participant_id_of(&opponent.puuid))
+                    .and_then(|rival_id| frame.participant(rival_id))
+                    .cloned();
+                Some((mine, rival))
             });
+            let gold_at_15 = frame_15.as_ref().map(|(mine, _)| mine.total_gold);
+            let lane_diff = |pick: fn(&crate::riot::FrameParticipant) -> i64| {
+                frame_15
+                    .as_ref()
+                    .and_then(|(mine, rival)| rival.as_ref().map(|rival| pick(mine) - pick(rival)))
+            };
+            let lane_gold_diff_15 = lane_diff(|frame| frame.total_gold);
+            let lane_cs_diff_15 = lane_diff(|frame| frame.cs);
+            let lane_xp_diff_15 = lane_diff(|frame| frame.xp);
             tx.execute(
                 "INSERT INTO observations
                  (match_id, champion_id, role, queue_id, patch, win,
                   primary_style_id, sub_style_id, rune_ids, spell_ids, item_ids,
                   enemy_champion_id, skill_sequence, purchase_order,
                   kills, deaths, assists, cs, damage_to_champions,
-                  duration_secs, gold_at_15)
+                  duration_secs, gold_at_15,
+                  lane_gold_diff_15, lane_cs_diff_15, lane_xp_diff_15)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
-                         ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+                         ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
                 params![
                     detail.match_id,
                     participant.champion_id,
@@ -626,6 +675,9 @@ impl Store {
                     participant.damage_to_champions,
                     detail.game_duration_secs,
                     gold_at_15,
+                    lane_gold_diff_15,
+                    lane_cs_diff_15,
+                    lane_xp_diff_15,
                 ],
             )
             .map_err(db_error)?;
@@ -1326,6 +1378,132 @@ impl Store {
         aggregate.matchups = collect(matchups);
         aggregate
     }
+
+    /// Agregados de un cruce concreto contra el rival de línea
+    /// (v0.14): winrate, diferencias medias al 15 con su muestra
+    /// propia, páginas de runas y primer objeto completo en ese
+    /// cruce. Sin observaciones, agregado vacío (games = 0).
+    pub fn matchup_aggregate(
+        &self,
+        champion_id: i64,
+        role: Role,
+        mode: RankedMode,
+        patch: &str,
+        enemy_champion_id: i64,
+    ) -> MatchupAggregate {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = match conn.prepare(
+            "SELECT win, primary_style_id, sub_style_id, rune_ids, item_ids,
+                    purchase_order, lane_gold_diff_15, lane_cs_diff_15,
+                    lane_xp_diff_15
+             FROM observations
+             WHERE champion_id = ?1 AND role = ?2 AND queue_id = ?3
+               AND patch = ?4 AND enemy_champion_id = ?5",
+        ) {
+            Ok(stmt) => stmt,
+            Err(_) => return MatchupAggregate::default(),
+        };
+        let rows = stmt.query_map(
+            params![
+                champion_id,
+                role.slug(),
+                mode.queue_id(),
+                patch,
+                enemy_champion_id
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, Option<i64>>(6)?,
+                    row.get::<_, Option<i64>>(7)?,
+                    row.get::<_, Option<i64>>(8)?,
+                ))
+            },
+        );
+        let mut aggregate = MatchupAggregate::default();
+        let mut pages: HashMap<RunePage, (u64, u64)> = HashMap::new();
+        let mut first_items: HashMap<i64, (u64, u64)> = HashMap::new();
+        let (mut gold_sum, mut cs_sum, mut xp_sum) = (0i64, 0i64, 0i64);
+        if let Ok(rows) = rows {
+            for row in rows.flatten() {
+                let (
+                    win,
+                    primary,
+                    sub,
+                    rune_json,
+                    item_json,
+                    purchase_json,
+                    gold_diff,
+                    cs_diff,
+                    xp_diff,
+                ) = row;
+                let win = win != 0;
+                aggregate.games += 1;
+                if win {
+                    aggregate.wins += 1;
+                }
+                if let (Some(gold), Some(cs), Some(xp)) = (gold_diff, cs_diff, xp_diff) {
+                    aggregate.lane_games += 1;
+                    gold_sum += gold;
+                    cs_sum += cs;
+                    xp_sum += xp;
+                }
+                if let Ok(rune_ids) = serde_json::from_str::<Vec<i64>>(&rune_json) {
+                    if rune_ids.len() == 9 {
+                        let page = RunePage {
+                            primary_style_id: primary,
+                            sub_style_id: sub,
+                            rune_ids,
+                        };
+                        let entry = pages.entry(page).or_default();
+                        entry.0 += 1;
+                        if win {
+                            entry.1 += 1;
+                        }
+                    }
+                }
+                // Primer objeto completo: el primero del orden de
+                // compra que sigue en el inventario final y no son
+                // botas ni consumibles. Los componentes comprados y
+                // consumidos al completar no están en el final.
+                let final_items: Vec<i64> = serde_json::from_str(&item_json).unwrap_or_default();
+                if let Some(purchase_json) = purchase_json {
+                    if let Ok(order) = serde_json::from_str::<Vec<i64>>(&purchase_json) {
+                        if let Some(first) = order.iter().find(|id| {
+                            final_items.contains(id)
+                                && !is_boots(**id)
+                                && !EXCLUDED_ITEMS.contains(id)
+                        }) {
+                            let entry = first_items.entry(*first).or_default();
+                            entry.0 += 1;
+                            if win {
+                                entry.1 += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if aggregate.lane_games > 0 {
+            let n = aggregate.lane_games as f64;
+            aggregate.avg_gold_diff_15 = Some(gold_sum as f64 / n);
+            aggregate.avg_cs_diff_15 = Some(cs_sum as f64 / n);
+            aggregate.avg_xp_diff_15 = Some(xp_sum as f64 / n);
+        }
+        fn collect<T>(map: HashMap<T, (u64, u64)>) -> Vec<CountedOption<T>> {
+            map.into_iter()
+                .map(|(value, (games, wins))| CountedOption { value, games, wins })
+                .collect()
+        }
+        aggregate.rune_pages = collect(pages);
+        aggregate.first_items = collect(first_items);
+        aggregate
+    }
 }
 
 #[cfg(test)]
@@ -1586,6 +1764,69 @@ mod tests {
         assert_eq!(personal.patch.as_deref(), Some("16.24"));
         store.record_personal_match(&personal);
         assert_eq!(store.personal_matches(1)[0].patch.as_deref(), Some("16.24"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn matchup_aggregate_lane_diffs_runes_and_first_item() {
+        let (store, dir) = temp_store();
+        // Timeline: compras (starter, componente, primer objeto,
+        // botas) y frame al 15 de Warwick (1) contra Lee Sin (2).
+        let timeline = parse_match_timeline(&json!({
+            "info": {
+                "participants": [
+                    {"participantId": 1, "puuid": "p1"},
+                    {"participantId": 2, "puuid": "p2"}
+                ],
+                "frames": [
+                    {"timestamp": 0, "events": [
+                        {"type": "ITEM_PURCHASED", "participantId": 1, "itemId": 1102},
+                        {"type": "ITEM_PURCHASED", "participantId": 1, "itemId": 1036},
+                        {"type": "ITEM_PURCHASED", "participantId": 1, "itemId": 6631},
+                        {"type": "ITEM_PURCHASED", "participantId": 1, "itemId": 3047}
+                    ]},
+                    {"timestamp": 15 * 60_000,
+                     "participantFrames": {
+                        "1": {"participantId": 1, "totalGold": 6800,
+                              "minionsKilled": 30, "jungleMinionsKilled": 90,
+                              "xp": 6500, "level": 9},
+                        "2": {"participantId": 2, "totalGold": 6200,
+                              "minionsKilled": 25, "jungleMinionsKilled": 80,
+                              "xp": 6100, "level": 9}
+                     },
+                     "events": []}
+                ]
+            }
+        }));
+        for i in 0..3 {
+            let detail = warwick_match(&format!("EUW1_matchup{i}"), i < 2, 6631, 64);
+            store.record_match(&detail, Some(&timeline)).unwrap();
+        }
+        // Sin timeline: cuenta para el cruce, no para las diferencias.
+        let detail = warwick_match("EUW1_matchup_sin_timeline", true, 6631, 64);
+        store.record_match(&detail, None).unwrap();
+        // Otro rival: no entra en este cruce.
+        let detail = warwick_match("EUW1_otro_rival", true, 6631, 104);
+        store.record_match(&detail, Some(&timeline)).unwrap();
+
+        let aggregate = store.matchup_aggregate(19, Role::Jungle, RankedMode::SoloDuo, "16.24", 64);
+        assert_eq!(aggregate.games, 4);
+        assert_eq!(aggregate.wins, 3);
+        assert_eq!(aggregate.lane_games, 3);
+        assert_eq!(aggregate.avg_gold_diff_15, Some(600.0));
+        assert_eq!(aggregate.avg_cs_diff_15, Some(15.0));
+        assert_eq!(aggregate.avg_xp_diff_15, Some(400.0));
+        assert_eq!(aggregate.rune_pages.len(), 1);
+        assert_eq!(aggregate.rune_pages[0].games, 4);
+        // Primer objeto completo: 6631 (ni starter, ni componente
+        // 1036 que no queda en el inventario final, ni botas).
+        assert_eq!(aggregate.first_items.len(), 1);
+        assert_eq!(aggregate.first_items[0].value, 6631);
+        assert_eq!(aggregate.first_items[0].games, 3);
+        // Cruce sin observaciones: vacío, sin inventar.
+        let empty = store.matchup_aggregate(19, Role::Jungle, RankedMode::SoloDuo, "16.24", 999);
+        assert_eq!(empty.games, 0);
+        assert_eq!(empty.win_rate(), None);
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -17,6 +17,34 @@ pub struct NamedId {
     pub icon_path: Option<String>,
 }
 
+/// Datos de compra de un objeto desde `item.json` (v0.14): precio
+/// total y de combinación (`gold.base`), componentes directos
+/// (`from`), en qué se convierte (`into`) y etiquetas. Sirve para la
+/// ruta de componentes por vueltas a base; un objeto sin precio
+/// comprable queda fuera de esa ruta.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ItemInfo {
+    pub id: i64,
+    pub name: String,
+    pub gold_total: i64,
+    pub gold_base: i64,
+    pub purchasable: bool,
+    pub from: Vec<i64>,
+    pub into: Vec<i64>,
+    pub tags: Vec<String>,
+}
+
+impl ItemInfo {
+    pub fn has_tag(&self, tag: &str) -> bool {
+        self.tags.iter().any(|t| t.eq_ignore_ascii_case(tag))
+    }
+
+    /// Componente defensivo temprano (armadura, RM o vida).
+    pub fn is_defensive(&self) -> bool {
+        self.has_tag("Armor") || self.has_tag("SpellBlock") || self.has_tag("Health")
+    }
+}
+
 /// Perfil heurístico de un campeón desde Data Dragon: etiquetas
 /// (Tank, Mage, Marksman…) y la escala 0-10 de ataque/magia/defensa.
 /// Sirve para estimar composición; es una heurística, no una verdad.
@@ -63,6 +91,7 @@ pub struct DataDragon {
     champion_profiles: HashMap<i64, ChampionProfile>,
     champion_by_name: HashMap<String, i64>,
     items: HashMap<i64, NamedId>,
+    item_infos: HashMap<i64, ItemInfo>,
     item_by_name: HashMap<String, i64>,
     runes: HashMap<i64, NamedId>,
     rune_by_name: HashMap<String, i64>,
@@ -155,6 +184,53 @@ impl DataDragon {
                             id,
                             name: name.to_string(),
                             icon_path: None,
+                        },
+                    );
+                    let gold = item.get("gold");
+                    let gold_value = |field: &str| {
+                        gold.and_then(|gold| gold.get(field))
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0)
+                    };
+                    let id_list = |field: &str| -> Vec<i64> {
+                        item.get(field)
+                            .and_then(Value::as_array)
+                            .map(|values| {
+                                values
+                                    .iter()
+                                    .filter_map(|value| {
+                                        value
+                                            .as_str()
+                                            .and_then(|s| s.parse::<i64>().ok())
+                                            .or_else(|| value.as_i64())
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    };
+                    dd.item_infos.insert(
+                        id,
+                        ItemInfo {
+                            id,
+                            name: name.to_string(),
+                            gold_total: gold_value("total"),
+                            gold_base: gold_value("base"),
+                            purchasable: gold
+                                .and_then(|gold| gold.get("purchasable"))
+                                .and_then(Value::as_bool)
+                                .unwrap_or(true),
+                            from: id_list("from"),
+                            into: id_list("into"),
+                            tags: item
+                                .get("tags")
+                                .and_then(Value::as_array)
+                                .map(|tags| {
+                                    tags.iter()
+                                        .filter_map(Value::as_str)
+                                        .map(str::to_string)
+                                        .collect()
+                                })
+                                .unwrap_or_default(),
                         },
                     );
                 }
@@ -306,6 +382,11 @@ impl DataDragon {
 
     pub fn item_name(&self, id: i64) -> Option<&str> {
         self.items.get(&id).map(|i| i.name.as_str())
+    }
+
+    /// Precio y componentes de un objeto, si Data Dragon los trae.
+    pub fn item_info(&self, id: i64) -> Option<&ItemInfo> {
+        self.item_infos.get(&id)
     }
 
     pub fn rune_name(&self, id: i64) -> Option<&str> {
@@ -480,8 +561,18 @@ mod tests {
                           "info": {"attack": 8, "defense": 5, "magic": 3, "difficulty": 6}}
             }}),
             &json!({"data": {
-                "6655": {"name": "Luden's Companion"},
-                "3020": {"name": "Sorcerer's Shoes"}
+                "6655": {"name": "Luden's Companion",
+                         "gold": {"base": 650, "purchasable": true, "total": 2850},
+                         "from": ["3802", "1026"], "into": [], "tags": ["SpellDamage"]},
+                "3020": {"name": "Sorcerer's Shoes",
+                         "gold": {"base": 800, "purchasable": true, "total": 1100},
+                         "from": ["1001"], "tags": ["Boots"]},
+                "3802": {"name": "Lost Chapter",
+                         "gold": {"base": 465, "purchasable": true, "total": 1200},
+                         "from": ["1052", "1027"], "into": ["6655"], "tags": ["SpellDamage"]},
+                "1026": {"name": "Blasting Wand",
+                         "gold": {"base": 850, "purchasable": true, "total": 850},
+                         "tags": ["SpellDamage"]}
             }}),
             &json!([
                 {"id": 8200, "name": "Sorcery", "icon": "perk-images/Styles/7202_Sorcery.png",
@@ -510,6 +601,15 @@ mod tests {
         assert_eq!(dd.style_of_rune(8214), Some(8200));
         assert!(dd.is_rune(5008));
         assert!(!dd.is_item(999999));
+
+        // Precios y componentes (v0.14).
+        let luden = dd.item_info(6655).unwrap();
+        assert_eq!(luden.gold_total, 2850);
+        assert_eq!(luden.gold_base, 650);
+        assert_eq!(luden.from, vec![3802, 1026]);
+        assert!(luden.purchasable && luden.has_tag("SpellDamage"));
+        assert_eq!(dd.item_info(3802).unwrap().into, vec![6655]);
+        assert!(dd.item_info(999999).is_none());
 
         let ahri = dd.champion_profile(103).unwrap();
         assert!(ahri.has_tag("Mage"));

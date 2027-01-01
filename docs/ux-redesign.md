@@ -41,15 +41,24 @@ es donde la app vive, había que buscar la build entre el ruido.
   - Runas en dos filas (rama principal / secundaria + estadísticas).
   - Hechizos y orden de habilidades (prioridad grande; nivel a nivel
     plegado).
-  - Inicio, **orden de compra numerado** y situacionales como opciones.
+  - Inicio, **orden de compra numerado**, «Componentes y vueltas a
+    base» plegado (v0.14: componentes con precios, escenarios
+    450/900/1300 y prioridad por detrás/por delante) y situacionales
+    como opciones.
   - «Tú con este campeón» (rango, maestría, tus resultados) o la
     invitación a configurar la clave.
   - Fuente y contraste, plegado.
 - Raíl derecho — el contexto:
-  - Asistente de draft cuando hay selección: fase, baneos sugeridos y
-    enemigos visibles; ranking de pool y composiciones plegados. (El
-    ajuste situacional ya no vive aquí: es la variante «Contra este
-    equipo» del selector, v0.8.)
+  - Asistente de draft cuando hay selección: fase, baneos sugeridos,
+    enemigos visibles y una línea con el hueco principal de tu
+    equipo y si tu pool lo cubre (v0.14, heurística etiquetada);
+    ranking de pool y composiciones plegados. (El ajuste situacional
+    ya no vive aquí: es la variante «Contra este equipo» del
+    selector, v0.8.)
+  - «Tu línea» (v0.14) solo cuando el rival de línea ya se conoce:
+    winrate del cruce etiquetado por fuente y detalle plegable
+    (diferencias al 15, runas/primer objeto del cruce, tu historial).
+    Sin rival visible no ocupa sitio.
   - Débil contra / Fuerte contra (con el rival de línea destacado);
     sinergias plegadas.
 - Avisos: modo no soportado y guardarraíl como bandas claras arriba.
@@ -105,7 +114,11 @@ La build es una secuencia de compra, no una lista de objetos finales:
   la secuencia.
 - El item set aplicado al cliente refleja los mismos bloques
   (Inicio / Primer objeto / Botas / Núcleo / Situacionales), porque es
-  lo que se ve en la tienda.
+  lo que se ve en la tienda. Desde la v0.14 lleva además un único
+  bloque **Componentes** tras Inicio —no uno por vuelta a base, para
+  no liar la lectura— con los componentes del primer objeto y de las
+  botas en orden de prioridad (precios de Data Dragon; sin datos de
+  precio, el objeto queda fuera).
 - Las recomendaciones antiguas en caché (botas dentro del núcleo) se
   normalizan al leerlas: `normalize_purchase_order` es idempotente.
 
@@ -154,6 +167,9 @@ La build es una secuencia de compra, no una lista de objetos finales:
 | Colector automático y cobertura (v0.10) | Ajustes → Colector local: casilla + estado discreto (última/próxima tanda) y panel de cobertura con barras n=50/n=500, parche anterior y estimación solo con ritmo observado |
 | Actualización, bandeja y atajo (v0.11) | Banda discreta bajo la barra de título con enlace a la release y «Ahora no»; ajustes en Preferencias; icono de bandeja nativo de Slint (clic abre, menú Abrir/Salir); Ctrl+Alt+R muestra/oculta en Windows |
 | Guardarraíl | Ajustes (configurar) + banda de aviso en Partida/Progreso |
+| Matchup en detalle (v0.14) | Tarjeta «Tu línea» en el raíl, solo con rival visible; detalle plegado |
+| Ruta de componentes (v0.14) | Plegable en la build + bloque «Componentes» en el item set aplicado |
+| Hueco de composición (v0.14) | Una línea en la tarjeta Draft, con cobertura de tu pool |
 | Enlace OP.GG | Cabecera de Partida |
 | Acerca de / atribuciones | Ajustes + diálogo |
 

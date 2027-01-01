@@ -70,6 +70,26 @@ pub const HARD_CC_IDS: &[i64] = &[
     526, // Rell
 ];
 
+/// Campeones con engage claro (iniciar pelea) para el hueco de
+/// composición. Tabla explícita y pequeña, como las demás.
+pub const ENGAGE_IDS: &[i64] = &[
+    32,  // Amumu
+    89,  // Leona
+    111, // Nautilus
+    113, // Sejuani
+    154, // Zac
+    497, // Rakan
+    12,  // Alistar
+    526, // Rell
+    516, // Ornn
+    54,  // Malphite
+    59,  // Jarvan IV
+    254, // Vi
+    875, // Sett
+    3,   // Galio
+    777, // Yone
+];
+
 fn strong_healing(id: i64) -> bool {
     STRONG_HEALING_IDS.contains(&id)
 }
@@ -290,6 +310,79 @@ pub fn analyze_composition(
         composition.physical_share = Some(physical_sum / profiled as f64);
     }
     composition
+}
+
+/// Hueco principal de tu composición visible (v0.14): una línea
+/// con lo que más falta —frontline, daño mágico/físico, engage o CC
+/// duro— y si algún campeón de tu pool lo cubre. Heurística desde
+/// Data Dragon y las tablas explícitas; `None` si aún hay pocos
+/// picks visibles para juzgar o no falta nada claro.
+///
+/// `ally_ids` incluye tu pick si ya elegiste. `pool` son candidatos
+/// (id, nombre, perfil) ya filtrados a tu rol y no baneados/elegidos.
+pub fn composition_gap(
+    ally_ids: &[i64],
+    ally: &TeamComposition,
+    pool: &[(i64, String, Option<ChampionProfile>)],
+) -> Option<String> {
+    // Con menos de 3 picks visibles, cualquier «hueco» es ruido.
+    if ally_ids.len() < 3 {
+        return None;
+    }
+    let has_engage = ally_ids.iter().any(|id| ENGAGE_IDS.contains(id));
+    // Prioridad: sin frontline no hay quien aguante; luego el daño
+    // de un solo tipo se contrarresta con una resistencia; engage y
+    // CC deciden cómo empiezan las peleas.
+    type CoversGap = Box<dyn Fn(i64, &ChampionProfile) -> bool>;
+    let gap: Option<(&str, CoversGap)> = if ally.frontline_count == 0 {
+        Some((
+            "frontline",
+            Box::new(|_, profile: &ChampionProfile| profile.is_frontline()),
+        ))
+    } else if ally
+        .physical_share
+        .map(|share| share >= 0.7)
+        .unwrap_or(false)
+    {
+        Some((
+            "daño mágico",
+            Box::new(|_, profile: &ChampionProfile| profile.physical_weight() < 0.5),
+        ))
+    } else if ally
+        .physical_share
+        .map(|share| share <= 0.3)
+        .unwrap_or(false)
+    {
+        Some((
+            "daño físico",
+            Box::new(|_, profile: &ChampionProfile| profile.physical_weight() > 0.5),
+        ))
+    } else if !has_engage {
+        Some(("engage", Box::new(|id, _| ENGAGE_IDS.contains(&id))))
+    } else if ally.hard_cc_count == 0 {
+        Some(("CC duro", Box::new(|id, _| hard_cc(id))))
+    } else {
+        None
+    };
+    let (label, covers) = gap?;
+    let covering: Vec<&str> = pool
+        .iter()
+        .filter(|(id, _, profile)| {
+            profile
+                .as_ref()
+                .map(|profile| covers(*id, profile))
+                .unwrap_or(false)
+        })
+        .map(|(_, name, _)| name.as_str())
+        .collect();
+    Some(if covering.is_empty() {
+        format!("A tu equipo le falta {label} (heurística); nadie de tu pool lo cubre")
+    } else {
+        format!(
+            "A tu equipo le falta {label} (heurística); de tu pool lo cubre: {}",
+            covering.join(", ")
+        )
+    })
 }
 
 /// Ordena tu pool para tu rol con puntuación desglosada.
@@ -790,6 +883,64 @@ mod tests {
         let empty = analyze_composition(&[], profiles);
         assert_eq!(empty.physical_share, None);
         assert!(empty.summary_es(|id| id.to_string()).contains("Sin picks"));
+    }
+
+    #[test]
+    fn composition_gap_names_main_hole_and_pool_cover() {
+        // Tres picks físicos sin frontline: manda la frontline.
+        let profiles = |id: i64| match id {
+            145 => Some(profile(&["Marksman"], 8, 3, 5)),
+            64 => Some(profile(&["Fighter", "Assassin"], 8, 3, 5)),
+            157 => Some(profile(&["Fighter", "Assassin"], 8, 2, 4)),
+            _ => None,
+        };
+        let ally_ids = vec![145, 64, 157];
+        let ally = analyze_composition(&ally_ids, profiles);
+        let pool = vec![
+            (
+                19,
+                "Warwick".to_string(),
+                Some(profile(&["Fighter", "Tank"], 7, 3, 6)),
+            ),
+            (
+                103,
+                "Ahri".to_string(),
+                Some(profile(&["Mage", "Assassin"], 3, 8, 4)),
+            ),
+        ];
+        let gap = composition_gap(&ally_ids, &ally, &pool).unwrap();
+        assert!(gap.contains("frontline"), "{gap}");
+        assert!(gap.contains("Warwick"), "{gap}");
+        assert!(!gap.contains("Ahri"), "{gap}");
+
+        // Con frontline y daño repartido pero sin engage ni CC duro
+        // en la tabla: el hueco es engage.
+        let profiles2 = |id: i64| match id {
+            36 => Some(profile(&["Tank", "Fighter"], 5, 5, 7)),
+            145 => Some(profile(&["Marksman"], 8, 3, 5)),
+            103 => Some(profile(&["Mage"], 3, 8, 4)),
+            _ => None,
+        };
+        let ally_ids2 = vec![36, 145, 103];
+        let ally2 = analyze_composition(&ally_ids2, profiles2);
+        let gap2 = composition_gap(&ally_ids2, &ally2, &[]).unwrap();
+        assert!(gap2.contains("engage"), "{gap2}");
+        assert!(gap2.contains("nadie de tu pool"), "{gap2}");
+
+        // Pocos picks: no se juzga.
+        let ally3 = analyze_composition(&[145, 64], profiles);
+        assert!(composition_gap(&[145, 64], &ally3, &pool).is_none());
+
+        // Equipo completo: frontline, engage, CC y daño mixto.
+        let profiles4 = |id: i64| match id {
+            111 => Some(profile(&["Tank", "Support"], 4, 6, 7)),
+            145 => Some(profile(&["Marksman"], 8, 3, 5)),
+            103 => Some(profile(&["Mage"], 3, 8, 4)),
+            _ => None,
+        };
+        let ally_ids4 = vec![111, 145, 103];
+        let ally4 = analyze_composition(&ally_ids4, profiles4);
+        assert!(composition_gap(&ally_ids4, &ally4, &pool).is_none());
     }
 
     fn base_rec() -> Recommendation {
