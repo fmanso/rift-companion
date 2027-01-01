@@ -1,0 +1,145 @@
+# Rediseño UX/UI — Rift Companion
+
+## El problema
+
+La interfaz creció por versiones apilando tarjetas: sidebar con ajustes,
+colector, pool y guardarraíl; columna principal con conexión,
+recomendación, counters, sinergias, draft, situacional, perfil, sesión,
+gráfica de LP, panel de pool y postpartida. Todo visible a la vez,
+mucho texto explicativo y jerarquía débil. En selección de campeón, que
+es donde la app vive, había que buscar la build entre el ruido.
+
+## Principios
+
+1. **Una tarea por sección.** Partida para jugar, Progreso para revisar,
+   Ajustes para configurar. Nada de mezclar configuración con la
+   selección en vivo.
+2. **De un vistazo en selección.** Campeón, rol, fuente, winrate y un
+   único botón principal (Aplicar) siempre visibles arriba. La build en
+   iconos con nombres cortos; el detalle, plegado.
+3. **Texto mínimo.** Etiquetas cortas, números grandes, motivos en una
+   línea. Las explicaciones largas solo donde se configura (Ajustes) o
+   tras un plegable.
+4. **Estados vacíos con una acción.** Sin cliente, modo no soportado,
+   sin clave o sin datos: qué pasa y qué hacer, en dos líneas.
+5. **Nada se pierde.** Todo lo que había sigue existiendo; lo secundario
+   baja un nivel (plegable o pestaña), no desaparece.
+
+## Mapa de navegación
+
+### Partida (pestaña por defecto)
+- Cabecera: icono y nombre del campeón, rol, insignia de fuente
+  (OP.GG / local / caché / preset, con parche y muestra), winrate,
+  botón **Aplicar al cliente**, casilla de auto-aplicar y enlace a OP.GG.
+- Barra fina de selección manual (campeón, rol, actualizar).
+- Columna principal — la build:
+  - Runas en dos filas (rama principal / secundaria + estadísticas).
+  - Hechizos y orden de habilidades (prioridad grande; nivel a nivel
+    plegado).
+  - Inicio, **orden de compra numerado** y situacionales como opciones.
+  - «Tú con este campeón» (rango, maestría, tus resultados) o la
+    invitación a configurar la clave.
+  - Fuente y contraste, plegado.
+- Raíl derecho — el contexto:
+  - Asistente de draft cuando hay selección: fase, baneos sugeridos,
+    enemigos visibles, ajuste situacional con su botón de aplicar;
+    ranking de pool y composiciones plegados.
+  - Débil contra / Fuerte contra (con el rival de línea destacado);
+    sinergias plegadas.
+- Avisos: modo no soportado y guardarraíl como bandas claras arriba.
+
+### Progreso
+- Selector Solo/Dúo · Flex.
+- Sesión de hoy (W-L, racha, LP neto, últimas partidas) y última
+  partida.
+- Gráfica de LP de 30 días y panel de tu pool.
+
+### Ajustes
+- Clave de Riot (guardar, probar, borrar), plataforma y Riot ID de
+  respaldo.
+- Preferencias: auto-aplicar y guardarraíl.
+- Colector local: pool editable, propuesta desde maestría, bracket,
+  modo, iniciar/detener y progreso.
+- Acerca de y atribuciones.
+
+La barra de título propia muestra icono, nombre, cola detectada y fase
+del draft. La navegación lateral muestra el estado de conexión con el
+cliente y un punto en «Partida» cuando hay selección en curso y estás
+en otra pestaña. La ventana sin marco, el arrastre, los botones de
+ventana, la posición recordada y el icono se mantienen.
+
+## Regla de orden de compra
+
+La build es una secuencia de compra, no una lista de objetos finales:
+
+**Inicio → primer objeto → botas → resto del núcleo → situacionales
+(opciones, no pasos).**
+
+- Las botas tier 2 viven fuera del núcleo (`boots_item_id`) y su sitio
+  en la secuencia lo marca `purchase_order_ids`. Nunca aparecen en
+  último lugar si hay núcleo: el fallo histórico era añadirlas al final
+  del núcleo de OP.GG.
+- Con OP.GG se respeta el orden de `core_items` y las botas se colocan
+  tras el primer objeto.
+- Con el colector local, el orden sale de las posiciones medias de
+  compra observadas en los timelines; si las botas se compran antes
+  del primer objeto de forma habitual, van antes.
+- La variante situacional sustituye las botas en su misma posición de
+  la secuencia.
+- El item set aplicado al cliente refleja los mismos bloques
+  (Inicio / Primer objeto / Botas / Núcleo / Situacionales), porque es
+  lo que se ve en la tienda.
+- Las recomendaciones antiguas en caché (botas dentro del núcleo) se
+  normalizan al leerlas: `normalize_purchase_order` es idempotente.
+
+## Sistema visual
+
+- Paleta: fondo azul marino, superficies en dos niveles, borde dorado
+  tenue, texto en tres niveles, acentos dorado y teal, y colores
+  semánticos de éxito, aviso y error. Definida una sola vez en el
+  global `Theme` de `app.slint`.
+- Tipografía: 26 título, 15 sección, 13 cuerpo, 11 pie/etiqueta.
+- Espaciados en múltiplos de 2 (6/8/12/14/16/20), radios 14/9.
+- Componentes reutilizables: tarjeta, botón primario/secundario,
+  segmentado, insignia, plegable, estado vacío, fila de iconos, lista
+  de matchups, secuencia de compra numerada, banda de aviso y
+  navegación con iconos dibujados (sin emojis).
+- Los controles estándar de Slint (combos, campos, casillas) se fuerzan
+  a esquema oscuro para que no desentonen.
+- Layout sin cortes: navegación fija de 184 px, contenido flexible con
+  `min-width: 0`, raíles con ancho propio y scroll solo vertical.
+  Ventana por defecto 1180×800, mínimo 980×640.
+
+## Checklist: funcionalidad antigua → dónde vive ahora
+
+| Antes | Ahora |
+|---|---|
+| Estado de conexión y fase | Navegación lateral (siempre visible) + cola/fase en la barra de título |
+| Modo no soportado | Banda de error en Partida, Aplicar desactivado |
+| Selección manual | Barra fina en Partida |
+| Recomendación, fuente, parche, muestra | Cabecera de Partida (insignia + winrate) |
+| Contraste de la otra fuente | Plegable «Fuente y contraste» en Partida |
+| Runas / hechizos / habilidades | Tarjeta de build, dos filas de runas; nivel a nivel plegado |
+| Objetos | Inicio + orden de compra numerado + situacionales |
+| Aplicar / situacional / auto-aplicar | Cabecera (principal y casilla) / tarjeta Draft / también en Ajustes |
+| Counters débil/fuerte, destacado de línea | Raíl derecho de Partida |
+| Sinergias | Plegable en el raíl derecho |
+| Draft: baneos, ranking, composición | Tarjeta Draft del raíl; ranking y composiciones plegados |
+| Build situacional con motivos | Tarjeta Draft, con su botón |
+| Perfil personal | «Tú con este campeón» en Partida |
+| Sesión, gráfica LP, panel de pool, postpartida | Progreso |
+| Ajustes Riot (clave, plataforma, Riot ID) | Ajustes |
+| Colector y pool editable | Ajustes |
+| Guardarraíl | Ajustes (configurar) + banda de aviso en Partida/Progreso |
+| Enlace OP.GG | Cabecera de Partida |
+| Acerca de / atribuciones | Ajustes + diálogo |
+
+## Qué se relegó y por qué
+
+- **Sinergias, ranking de pool, composiciones, nivel a nivel y
+  contraste**: detalle útil pero no decisivo en los segundos de la
+  selección; plegados a un clic.
+- **Textos explicativos** de auto-aplicar, guardarraíl y colector:
+  resumidos a una línea junto a su control en Ajustes.
+- **Picks enemigos visibles**: dentro de la tarjeta Draft, solo cuando
+  hay selección; fuera de ella no aportaban.

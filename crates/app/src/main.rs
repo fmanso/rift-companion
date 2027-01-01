@@ -231,6 +231,8 @@ fn shard_label(id: i64) -> &'static str {
 struct IconPayload {
     label: String,
     path: Option<PathBuf>,
+    /// Número de paso en la secuencia de compra ("" si no es un paso).
+    step: String,
 }
 
 #[derive(Clone)]
@@ -254,7 +256,7 @@ struct RecommendationPayload {
     runes: Vec<IconPayload>,
     spells: Vec<IconPayload>,
     starter: Vec<IconPayload>,
-    core: Vec<IconPayload>,
+    purchase: Vec<IconPayload>,
     situational: Vec<IconPayload>,
     weak_counters: Vec<MatchupPayload>,
     strong_counters: Vec<MatchupPayload>,
@@ -299,6 +301,7 @@ fn icon_items(payloads: &[IconPayload]) -> ModelRc<IconItem> {
                 icon,
                 label: SharedString::from(payload.label.as_str()),
                 has_icon,
+                step: SharedString::from(payload.step.as_str()),
             }
         })
         .collect();
@@ -315,7 +318,11 @@ async fn icon_payload(
         Some(url) => cache_icon(cache_dir, &url, &file_name).await,
         None => None,
     };
-    IconPayload { label, path }
+    IconPayload {
+        label,
+        path,
+        step: String::new(),
+    }
 }
 
 async fn build_payload(
@@ -380,10 +387,12 @@ async fn build_payload(
         );
     }
 
+    // Orden de compra realista: primer objeto, botas, resto del núcleo.
+    let purchase_ids = rec.purchase_sequence();
     let mut item_payloads = Vec::new();
     for ids in [
         &rec.starter_item_ids,
-        &rec.core_item_ids,
+        &purchase_ids,
         &rec.situational_item_ids,
     ] {
         let mut payloads = Vec::new();
@@ -402,10 +411,16 @@ async fn build_payload(
         item_payloads.push(payloads);
     }
     let mut item_payloads = item_payloads.into_iter();
+    let starter = item_payloads.next().unwrap_or_default();
+    let mut purchase = item_payloads.next().unwrap_or_default();
+    for (index, payload) in purchase.iter_mut().enumerate() {
+        payload.step = (index + 1).to_string();
+    }
+    let situational = item_payloads.next().unwrap_or_default();
 
     let winrate_label = match (rec.win_rate, rec.sample_size) {
-        (Some(rate), Some(sample)) => format!("Win rate {:.1}% · {sample} partidas", rate * 100.0),
-        (Some(rate), None) => format!("Win rate {:.1}%", rate * 100.0),
+        (Some(rate), Some(sample)) => format!("{:.1}% WR · {sample} partidas", rate * 100.0),
+        (Some(rate), None) => format!("{:.1}% WR", rate * 100.0),
         _ => String::new(),
     };
     let source_badge = if rec.source.is_local() {
@@ -490,7 +505,7 @@ async fn build_payload(
             .map(|c| c.to_string())
             .unwrap_or_else(|| "?".to_string()),
         champion_icon,
-        role_label: format!("Rol: {}", rec.role.label_es()),
+        role_label: rec.role.label_es().to_string(),
         source_badge,
         winrate_label,
         skill_order_label: rec.skill_order.join("  →  "),
@@ -498,9 +513,9 @@ async fn build_payload(
         has_opgg_url: rec.opgg_url.is_some(),
         runes,
         spells,
-        starter: item_payloads.next().unwrap_or_default(),
-        core: item_payloads.next().unwrap_or_default(),
-        situational: item_payloads.next().unwrap_or_default(),
+        starter,
+        purchase,
+        situational,
         weak_counters,
         strong_counters,
         synergies,
@@ -527,9 +542,13 @@ fn apply_payload(ui: &AppWindow, payload: RecommendationPayload) {
     ui.set_skill_sequence_label(SharedString::from(payload.skill_sequence_label.as_str()));
     ui.set_has_opgg_url(payload.has_opgg_url);
     ui.set_rune_items(icon_items(&payload.runes));
+    // Dos filas en la UI: rama principal (4) y secundaria + estadísticas.
+    let split = payload.runes.len().min(4);
+    ui.set_rune_primary_items(icon_items(&payload.runes[..split]));
+    ui.set_rune_secondary_items(icon_items(&payload.runes[split..]));
     ui.set_spell_items(icon_items(&payload.spells));
     ui.set_starter_items(icon_items(&payload.starter));
-    ui.set_core_items(icon_items(&payload.core));
+    ui.set_purchase_items(icon_items(&payload.purchase));
     ui.set_situational_items(icon_items(&payload.situational));
     ui.set_weak_counters(matchup_items(&payload.weak_counters));
     ui.set_strong_counters(matchup_items(&payload.strong_counters));
@@ -551,12 +570,12 @@ fn contrast_summary(rec: &Recommendation, dd: &DataDragon) -> String {
         rec.source.label_es().to_string()
     };
     let core_names: Vec<String> = rec
-        .core_item_ids
+        .purchase_sequence()
         .iter()
         .map(|id| dd.item_name(*id).unwrap_or("Objeto").to_string())
         .collect();
     format!(
-        "Contraste {source} · parche {} · n={} · winrate {} · núcleo: {}",
+        "Contraste {source} · parche {} · n={} · winrate {} · compra: {}",
         rec.patch.as_deref().unwrap_or("?"),
         rec.sample_size
             .map(|n| n.to_string())
@@ -1005,10 +1024,8 @@ fn paint_session(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
             n => format!("racha de {} derrota(s)", -n),
         };
         let mut lines = vec![format!(
-            "Hoy: {}V-{}D en {} partida(s) ranked · {streak_text}",
-            stats.wins,
-            stats.losses,
-            stats.games()
+            "{}V–{}D hoy · {streak_text}",
+            stats.wins, stats.losses
         )];
         for mode in [RankedMode::SoloDuo, RankedMode::Flex] {
             let net = net_lp_today(&guard.snapshots, mode, day_start);
@@ -1024,18 +1041,19 @@ fn paint_session(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
                 (Some(delta), NetLpReference::FirstToday) => {
                     format!("{}: {delta:+} LP desde que abriste la app", mode.label_es())
                 }
-                _ => format!("{}: LP neto de hoy sin referencia todavía", mode.label_es()),
+                _ => String::new(),
             };
-            lines.push(match latest_label {
-                Some(label) => format!("{text} · ahora {label}"),
-                None => text,
-            });
+            if !text.is_empty() || latest_label.is_some() {
+                lines.push(match (text.is_empty(), latest_label) {
+                    (false, Some(label)) => format!("{text} · ahora {label}"),
+                    (false, None) => text,
+                    (true, Some(label)) => format!("{}: ahora {label}", mode.label_es()),
+                    (true, None) => unreachable!(),
+                });
+            }
         }
         if !guard.has_api_key {
-            lines.push(
-                "Sin clave de Riot no se actualiza: esto es lo guardado en local. Configúrala para seguir tu sesión y tu LP."
-                    .to_string(),
-            );
+            lines.push("Sin clave de Riot: datos locales sin actualizar.".to_string());
         } else if guard.personal_loading {
             lines.push("Actualizando tus partidas recientes…".to_string());
         }
@@ -1075,15 +1093,7 @@ fn paint_session(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
         let since = rift_core::model::now_unix() as i64 - 30 * 86_400;
         let series = lp_series(&guard.snapshots, mode, since);
         let (graph_commands, graph_note, graph_max, graph_min) = if series.len() < 2 {
-            (
-                String::new(),
-                format!(
-                    "Aún no hay instantáneas suficientes de {} para dibujar la gráfica: se guarda una al arrancar, al terminar cada partida ranked y cada 15 minutos con la app abierta.",
-                    mode.label_es()
-                ),
-                String::new(),
-                String::new(),
-            )
+            (String::new(), String::new(), String::new(), String::new())
         } else {
             let min_value = series.iter().map(|p| p.1).min().unwrap_or(0);
             let max_value = series.iter().map(|p| p.1).max().unwrap_or(0);
@@ -1137,14 +1147,10 @@ fn paint_session(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
             .map(|entry| (entry.champion_id, entry.champion_name.clone(), entry.role))
             .collect();
         let (pool_note, pool_lines) = if pool.is_empty() {
-            (
-                "Define tu pool en «Colector local» para ver aquí tu rendimiento con cada campeón."
-                    .to_string(),
-                Vec::new(),
-            )
+            (String::new(), Vec::new())
         } else if !guard.has_api_key && guard.personal_matches.is_empty() {
             (
-                "Configura tu clave de Riot para cargar tus partidas y ver tu panel.".to_string(),
+                "Configura tu clave de Riot en Ajustes.".to_string(),
                 Vec::new(),
             )
         } else {
@@ -1188,13 +1194,7 @@ fn paint_session(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
                     )
                 })
                 .collect::<Vec<_>>();
-            (
-                format!(
-                    "Tus últimas partidas de {} guardadas en local; ordenado por partidas y winrate.",
-                    mode.label_es()
-                ),
-                lines,
-            )
+            (String::new(), lines)
         };
 
         (
@@ -1945,16 +1945,16 @@ fn fetch_postgame(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
                     .iter()
                     .map(|id| dd.item_name(*id).unwrap_or("Objeto").to_string())
                     .collect();
-                let matched = rec
-                    .core_item_ids
+                let sequence = rec.purchase_sequence();
+                let matched = sequence
                     .iter()
                     .filter(|id| summary.item_ids.contains(id))
                     .count();
                 lines.push(format!(
-                    "Tu build final: {}. De la recomendada ({}) llevabas {matched}/{} objetos núcleo.",
+                    "Tu build final: {}. De la recomendada ({}) llevabas {matched}/{} objetos del orden de compra.",
                     owned.join(", "),
                     rec.source.label_es(),
-                    rec.core_item_ids.len()
+                    sequence.len()
                 ));
             }
             lines.join("\n")

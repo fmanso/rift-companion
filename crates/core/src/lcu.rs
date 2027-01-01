@@ -469,16 +469,14 @@ fn item_block(title: &str, item_ids: &[i64]) -> Value {
 }
 
 pub fn item_set_payload(rec: &Recommendation) -> Value {
-    let mut blocks = Vec::new();
-    if !rec.starter_item_ids.is_empty() {
-        blocks.push(item_block("Iniciales", &rec.starter_item_ids));
-    }
-    if !rec.core_item_ids.is_empty() {
-        blocks.push(item_block("Núcleo", &rec.core_item_ids));
-    }
-    if !rec.situational_item_ids.is_empty() {
-        blocks.push(item_block("Situacionales", &rec.situational_item_ids));
-    }
+    // Bloques en orden de compra (Inicio → Primer objeto → Botas →
+    // Núcleo → Situacionales): es lo que el usuario ve en la tienda,
+    // y las botas ya no aparecen en último lugar.
+    let blocks: Vec<Value> = rec
+        .purchase_blocks()
+        .iter()
+        .map(|block| item_block(block.title, &block.item_ids))
+        .collect();
     json!({
         "title": item_set_title(rec),
         "type": "custom",
@@ -786,6 +784,8 @@ mod tests {
             spell_ids: vec![4, 12],
             starter_item_ids: vec![1056],
             core_item_ids: vec![6655, 3020],
+            boots_item_id: None,
+            purchase_order_ids: Vec::new(),
             situational_item_ids: vec![3089],
             skill_order: vec!["Q".into(), "W".into(), "E".into()],
             skill_sequence: vec![],
@@ -921,8 +921,15 @@ mod tests {
         );
         assert_eq!(merged[2]["associatedChampions"], json!([103]));
         let blocks = merged[2]["blocks"].as_array().unwrap();
-        assert_eq!(blocks.len(), 3);
+        // Bloques en orden de compra: las botas (3020, en el núcleo de
+        // la muestra legada) van tras el primer objeto, no al final.
+        let titles: Vec<&str> = blocks.iter().map(|b| b["type"].as_str().unwrap()).collect();
+        assert_eq!(
+            titles,
+            vec!["Inicio", "Primer objeto", "Botas", "Situacionales"]
+        );
         assert_eq!(blocks[1]["items"][0]["id"], json!("6655"));
+        assert_eq!(blocks[2]["items"][0]["id"], json!("3020"));
     }
     #[test]
     fn managed_names_carry_champion_role_and_source_within_limit() {

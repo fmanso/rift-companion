@@ -285,6 +285,8 @@ mod tests {
             spell_ids: vec![4, 11],
             starter_item_ids: vec![1102],
             core_item_ids: vec![6631],
+            boots_item_id: None,
+            purchase_order_ids: Vec::new(),
             situational_item_ids: vec![],
             skill_order: vec!["W".into(), "Q".into(), "E".into()],
             skill_sequence: vec![],

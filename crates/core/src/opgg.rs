@@ -457,6 +457,7 @@ struct Found {
     spell_sequences: Vec<Vec<i64>>,
     starter_items: Vec<i64>,
     core_items: Vec<i64>,
+    boots_items: Vec<i64>,
     situational_items: Vec<i64>,
     skill_order: Vec<String>,
     skill_sequence: Vec<String>,
@@ -701,10 +702,15 @@ fn extract_known_shape(payload: &Value, dd: &DataDragon, found: &mut Found) {
     if !starter.is_empty() {
         found.starter_items = starter;
     }
-    let mut core = ids_of(data.get("core_items").and_then(|v| v.get("ids")));
-    core.extend(ids_of(data.get("boots").and_then(|v| v.get("ids"))));
+    // Núcleo en el orden de OP.GG y botas aparte: su sitio en la
+    // secuencia de compra es tras el primer objeto, no al final.
+    let core = ids_of(data.get("core_items").and_then(|v| v.get("ids")));
     if !core.is_empty() {
         found.core_items = core;
+    }
+    let boots = ids_of(data.get("boots").and_then(|v| v.get("ids")));
+    if !boots.is_empty() {
+        found.boots_items = boots;
     }
     // Opciones situacionales: la primera opción de cada hueco tardío.
     let mut situational: Vec<i64> = Vec::new();
@@ -715,7 +721,10 @@ fn extract_known_shape(payload: &Value, dd: &DataDragon, found: &mut Found) {
             .and_then(|a| a.first())
         {
             for id in ids_of(first.get("ids")) {
-                if !situational.contains(&id) && !found.core_items.contains(&id) {
+                if !situational.contains(&id)
+                    && !found.core_items.contains(&id)
+                    && !found.boots_items.contains(&id)
+                {
                     situational.push(id);
                 }
             }
@@ -932,7 +941,7 @@ pub fn map_opgg_recommendation(
         ));
     }
 
-    let rec = Recommendation {
+    let mut rec = Recommendation {
         champion_id: champion.id,
         champion_name: champion.name.clone(),
         role,
@@ -946,6 +955,8 @@ pub fn map_opgg_recommendation(
         spell_ids,
         starter_item_ids: found.starter_items,
         core_item_ids: found.core_items,
+        boots_item_id: found.boots_items.first().copied(),
+        purchase_order_ids: Vec::new(),
         situational_item_ids: found.situational_items,
         skill_order: found.skill_order,
         skill_sequence: found.skill_sequence,
@@ -957,6 +968,7 @@ pub fn map_opgg_recommendation(
         source_note: None,
         fetched_at_unix: now_unix(),
     };
+    rec.normalize_purchase_order();
     dd.validate(&rec)?;
     Ok(rec)
 }
@@ -1041,7 +1053,9 @@ mod tests {
         assert_eq!(rec.rune_ids[0], 8214);
         assert_eq!(rec.spell_ids, vec![4, 12]);
         assert_eq!(rec.starter_item_ids, vec![1056]);
-        assert_eq!(rec.core_item_ids, vec![6655, 3020]);
+        assert_eq!(rec.core_item_ids, vec![6655]);
+        assert_eq!(rec.boots_item_id, Some(3020));
+        assert_eq!(rec.purchase_order_ids, vec![6655, 3020]);
         assert_eq!(rec.situational_item_ids, vec![3089]);
         assert_eq!(rec.skill_order, vec!["Q", "W", "E"]);
         assert!((rec.win_rate.unwrap() - 0.524).abs() < 0.001);
@@ -1096,7 +1110,9 @@ mod tests {
         );
         assert_eq!(rec.spell_ids, vec![4, 12]);
         assert_eq!(rec.starter_item_ids, vec![1056]);
-        assert_eq!(rec.core_item_ids, vec![6655, 3020]);
+        assert_eq!(rec.core_item_ids, vec![6655]);
+        assert_eq!(rec.boots_item_id, Some(3020));
+        assert_eq!(rec.purchase_order_ids, vec![6655, 3020]);
         assert_eq!(rec.situational_item_ids, vec![3089]);
         assert_eq!(rec.skill_order, vec!["Q", "W", "E"]);
         assert_eq!(rec.sample_size, Some(12345));

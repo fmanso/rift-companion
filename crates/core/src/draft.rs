@@ -9,7 +9,8 @@
 //! supresión y CC duro; se etiquetan como heurística en la interfaz.
 
 use crate::datadragon::ChampionProfile;
-use crate::model::{Recommendation, Role};
+pub use crate::model::BOOT_IDS;
+use crate::model::{is_boots, Recommendation, Role};
 use std::collections::{HashMap, HashSet};
 
 /// Campeones con curación fuerte (propia o al equipo) que justifican
@@ -77,11 +78,6 @@ fn hard_cc(id: i64) -> bool {
     HARD_CC_IDS.contains(&id)
 }
 
-/// IDs de botas conocidas (para detectar las de la build y sustituirlas).
-pub const BOOT_IDS: &[i64] = &[
-    3005, 3006, 3008, 3009, 3010, 3013, 3020, 3047, 3111, 3117, 3158, 3168, 3170, 3171, 3172, 3173,
-    3174, 3175, 3176,
-];
 pub const BOOTS_ARMOR: i64 = 3047; // Plated Steelcaps
 pub const BOOTS_MAGIC_RESIST: i64 = 3111; // Mercury's Treads
 pub const ITEM_MORELLONOMICON: i64 = 3165;
@@ -521,6 +517,7 @@ pub fn situational_plan(
         .unwrap_or(false);
     let mut adjustments: Vec<SituationalAdjustment> = Vec::new();
     let mut variant = base.clone();
+    variant.normalize_purchase_order();
 
     // Botas según el reparto de daño enemigo.
     if enemy.champion_ids.len() >= 3 {
@@ -545,19 +542,20 @@ pub fn situational_plan(
                 None
             };
             if let Some((boots, reason)) = wanted {
-                if is_item(boots) && !variant.core_item_ids.contains(&boots) {
-                    let replaced = variant
-                        .core_item_ids
-                        .iter()
-                        .position(|id| BOOT_IDS.contains(id))
-                        .map(|index| {
-                            let old = variant.core_item_ids[index];
-                            variant.core_item_ids[index] = boots;
-                            old
-                        });
-                    if replaced.is_none() {
-                        variant.core_item_ids.push(boots);
+                if is_item(boots) && variant.boots() != Some(boots) {
+                    // Sustitución en la misma posición de la secuencia de
+                    // compra; si no había botas, tras el primer objeto.
+                    let replaced = variant.boots();
+                    variant.boots_item_id = Some(boots);
+                    variant.core_item_ids.retain(|id| !is_boots(*id));
+                    if let Some(old) = replaced {
+                        for id in variant.purchase_order_ids.iter_mut() {
+                            if *id == old {
+                                *id = boots;
+                            }
+                        }
                     }
+                    variant.normalize_purchase_order();
                     adjustments.push(SituationalAdjustment {
                         item_id: boots,
                         replaces_item_id: replaced,
@@ -809,6 +807,8 @@ mod tests {
             spell_ids: vec![4, 11],
             starter_item_ids: vec![1102],
             core_item_ids: vec![6631, 3153, 3111], // núcleo con botas MR
+            boots_item_id: None,
+            purchase_order_ids: Vec::new(),
             situational_item_ids: vec![3065],
             skill_order: vec!["W".into(), "Q".into(), "E".into()],
             skill_sequence: vec![],
@@ -850,8 +850,10 @@ mod tests {
         assert!(items.contains(&ITEM_THORNMAIL));
         assert!(items.contains(&ITEM_QSS));
         // Las botas sustituyen a las MR en el núcleo; la base no cambia.
-        assert!(plan.variant.core_item_ids.contains(&BOOTS_ARMOR));
-        assert!(!plan.variant.core_item_ids.contains(&BOOTS_MAGIC_RESIST));
+        assert_eq!(plan.variant.boots_item_id, Some(BOOTS_ARMOR));
+        assert!(!plan.variant.core_item_ids.contains(&BOOTS_ARMOR));
+        // Las botas sustituidas quedan tras el primer objeto, no al final.
+        assert_eq!(plan.variant.purchase_order_ids[1], BOOTS_ARMOR);
         let boots = plan
             .adjustments
             .iter()
@@ -884,7 +886,7 @@ mod tests {
         let plan = situational_plan(&rec, Some(&own), &enemy, |id| format!("C{id}"), |_| true)
             .expect("debe haber ajustes");
         let items: Vec<i64> = plan.adjustments.iter().map(|a| a.item_id).collect();
-        assert!(items.contains(&BOOTS_MAGIC_RESIST));
+        assert_eq!(plan.variant.boots_item_id, Some(BOOTS_MAGIC_RESIST));
         assert!(items.contains(&ITEM_MORELLONOMICON)); // Nami cura
         assert!(items.contains(&ITEM_BANSHEES_VEIL)); // Malzahar suprime
         assert!(items.contains(&ITEM_VOID_STAFF)); // dos tanques

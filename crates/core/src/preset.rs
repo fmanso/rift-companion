@@ -20,6 +20,8 @@ pub struct Preset {
     #[serde(default)]
     pub core_item_ids: Vec<i64>,
     #[serde(default)]
+    pub boots_item_id: Option<i64>,
+    #[serde(default)]
     pub situational_item_ids: Vec<i64>,
     #[serde(default)]
     pub skill_order: Vec<String>,
@@ -27,7 +29,7 @@ pub struct Preset {
 
 impl Preset {
     pub fn to_recommendation(&self, role: Role) -> Recommendation {
-        Recommendation {
+        let mut rec = Recommendation {
             champion_id: self.champion_id,
             champion_name: self.champion_name.clone(),
             role,
@@ -41,6 +43,8 @@ impl Preset {
             spell_ids: self.spell_ids.clone(),
             starter_item_ids: self.starter_item_ids.clone(),
             core_item_ids: self.core_item_ids.clone(),
+            boots_item_id: self.boots_item_id,
+            purchase_order_ids: Vec::new(),
             situational_item_ids: self.situational_item_ids.clone(),
             skill_order: self.skill_order.clone(),
             skill_sequence: Vec::new(),
@@ -51,7 +55,9 @@ impl Preset {
             opgg_url: None,
             source_note: None,
             fetched_at_unix: now_unix(),
-        }
+        };
+        rec.normalize_purchase_order();
+        rec
     }
 }
 

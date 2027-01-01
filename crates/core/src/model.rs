@@ -288,7 +288,18 @@ pub struct Recommendation {
     pub rune_ids: Vec<i64>,
     pub spell_ids: Vec<i64>,
     pub starter_item_ids: Vec<i64>,
+    /// Núcleo SIN botas, en el orden de la fuente.
     pub core_item_ids: Vec<i64>,
+    /// Botas tier 2 recomendadas, fuera del núcleo: su sitio en la
+    /// secuencia de compra lo marca `purchase_order_ids`.
+    #[serde(default)]
+    pub boots_item_id: Option<i64>,
+    /// Secuencia de compra del núcleo + botas en orden realista
+    /// (primer objeto → botas → resto, o botas antes si la fuente
+    /// local lo indica). Vacía en recomendaciones antiguas: se
+    /// reconstruye al normalizar.
+    #[serde(default)]
+    pub purchase_order_ids: Vec<i64>,
     pub situational_item_ids: Vec<i64>,
     pub skill_order: Vec<String>,
     /// Secuencia completa de subida de habilidades, nivel a nivel.
@@ -311,13 +322,30 @@ pub struct Recommendation {
     pub fetched_at_unix: u64,
 }
 
+/// IDs de botas tier 2 (y variantes) conocidas.
+pub const BOOT_IDS: &[i64] = &[
+    3005, 3006, 3008, 3009, 3010, 3013, 3020, 3047, 3111, 3117, 3158, 3168, 3170, 3171, 3172, 3173,
+    3174, 3175, 3176,
+];
+
+pub fn is_boots(id: i64) -> bool {
+    BOOT_IDS.contains(&id)
+}
+
+/// Bloque de compra para la UI y el item set del cliente.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PurchaseBlock {
+    pub title: &'static str,
+    pub item_ids: Vec<i64>,
+}
+
 impl Recommendation {
     pub fn all_item_ids(&self) -> Vec<i64> {
         let mut ids = Vec::new();
         for id in self
             .starter_item_ids
             .iter()
-            .chain(&self.core_item_ids)
+            .chain(&self.purchase_sequence())
             .chain(&self.situational_item_ids)
         {
             if !ids.contains(id) {
@@ -325,6 +353,145 @@ impl Recommendation {
             }
         }
         ids
+    }
+
+    /// Núcleo sin botas (deduplicado, orden de la fuente).
+    pub fn core_without_boots(&self) -> Vec<i64> {
+        let mut core = Vec::new();
+        for id in &self.core_item_ids {
+            if !is_boots(*id) && !core.contains(id) {
+                core.push(*id);
+            }
+        }
+        core
+    }
+
+    /// Botas recomendadas, vengan del campo propio o de una
+    /// recomendación antigua que las traía dentro del núcleo.
+    pub fn boots(&self) -> Option<i64> {
+        self.boots_item_id
+            .filter(|id| is_boots(*id))
+            .or_else(|| self.core_item_ids.iter().copied().find(|id| is_boots(*id)))
+            .or_else(|| {
+                self.situational_item_ids
+                    .iter()
+                    .copied()
+                    .find(|id| is_boots(*id))
+            })
+    }
+
+    /// Secuencia de compra núcleo + botas en orden realista.
+    ///
+    /// Respeta `purchase_order_ids` si la fuente lo dio (colector local
+    /// desde timelines), pero corrige el caso histórico de las botas al
+    /// final: con núcleo presente, las botas van tras el primer objeto
+    /// salvo que la secuencia las ponga antes a propósito.
+    pub fn purchase_sequence(&self) -> Vec<i64> {
+        let core = self.core_without_boots();
+        let boots = self.boots();
+        let mut sequence: Vec<i64> = Vec::new();
+        for id in &self.purchase_order_ids {
+            if (core.contains(id) || Some(*id) == boots) && !sequence.contains(id) {
+                sequence.push(*id);
+            }
+        }
+        for id in &core {
+            if !sequence.contains(id) {
+                sequence.push(*id);
+            }
+        }
+        if let Some(boots) = boots {
+            if !sequence.contains(&boots) {
+                // Tras el primer objeto del núcleo (o al principio si no hay).
+                let at = usize::min(1, sequence.len());
+                sequence.insert(at, boots);
+            } else if core.len() > 1 && sequence.last() == Some(&boots) {
+                sequence.retain(|id| *id != boots);
+                sequence.insert(1, boots);
+            }
+        }
+        sequence
+    }
+
+    /// Deja la recomendación en la forma canónica: botas fuera del
+    /// núcleo y secuencia de compra explícita. Idempotente; se aplica
+    /// al construir desde cualquier fuente y al leer caché antigua.
+    pub fn normalize_purchase_order(&mut self) {
+        let boots = self.boots();
+        self.core_item_ids = self.core_without_boots();
+        self.boots_item_id = boots;
+        if let Some(boots) = boots {
+            self.situational_item_ids.retain(|id| *id != boots);
+        }
+        self.purchase_order_ids = self.purchase_sequence();
+    }
+
+    /// Bloques en orden de compra: Inicio → Primer objeto → Botas →
+    /// Núcleo → Situacionales (opciones, no pasos). Si la fuente pone
+    /// las botas antes del primer objeto, el bloque Botas va antes.
+    pub fn purchase_blocks(&self) -> Vec<PurchaseBlock> {
+        let mut blocks = Vec::new();
+        if !self.starter_item_ids.is_empty() {
+            blocks.push(PurchaseBlock {
+                title: "Inicio",
+                item_ids: self.starter_item_ids.clone(),
+            });
+        }
+        let sequence = self.purchase_sequence();
+        let boots = self.boots();
+        let mut first: Vec<i64> = Vec::new();
+        let mut rest: Vec<i64> = Vec::new();
+        for id in &sequence {
+            if Some(*id) == boots {
+                continue;
+            }
+            if first.is_empty() {
+                first.push(*id);
+            } else {
+                rest.push(*id);
+            }
+        }
+        let boots_first =
+            boots.is_some() && sequence.first() == boots.as_ref() && !first.is_empty();
+        if boots_first {
+            blocks.push(PurchaseBlock {
+                title: "Botas",
+                item_ids: vec![boots.unwrap()],
+            });
+        }
+        if !first.is_empty() {
+            blocks.push(PurchaseBlock {
+                title: "Primer objeto",
+                item_ids: first,
+            });
+        }
+        if let Some(boots) = boots {
+            if !boots_first {
+                blocks.push(PurchaseBlock {
+                    title: "Botas",
+                    item_ids: vec![boots],
+                });
+            }
+        }
+        if !rest.is_empty() {
+            blocks.push(PurchaseBlock {
+                title: "Núcleo",
+                item_ids: rest,
+            });
+        }
+        let situational: Vec<i64> = self
+            .situational_item_ids
+            .iter()
+            .copied()
+            .filter(|id| Some(*id) != boots && !sequence.contains(id))
+            .collect();
+        if !situational.is_empty() {
+            blocks.push(PurchaseBlock {
+                title: "Situacionales",
+                item_ids: situational,
+            });
+        }
+        blocks
     }
 }
 
@@ -480,4 +647,87 @@ pub fn normalize_name(value: &str) -> String {
         .filter(|c| c.is_alphanumeric())
         .flat_map(|c| c.to_lowercase())
         .collect()
+}
+
+#[cfg(test)]
+mod purchase_order_tests {
+    use super::*;
+
+    fn rec(core: Vec<i64>, boots: Option<i64>, sequence: Vec<i64>) -> Recommendation {
+        Recommendation {
+            champion_id: 19,
+            champion_name: "Warwick".into(),
+            role: Role::Jungle,
+            source: RecommendationSource::Opgg,
+            patch: None,
+            win_rate: None,
+            sample_size: None,
+            primary_style_id: 8000,
+            sub_style_id: 8200,
+            rune_ids: vec![8008, 9111, 9104, 8299, 8232, 8234, 5005, 5008, 5001],
+            spell_ids: vec![4, 11],
+            starter_item_ids: vec![1102],
+            core_item_ids: core,
+            boots_item_id: boots,
+            purchase_order_ids: sequence,
+            situational_item_ids: vec![3065],
+            skill_order: vec!["W".into(), "Q".into(), "E".into()],
+            skill_sequence: Vec::new(),
+            mode: RankedMode::SoloDuo,
+            weak_counters: Vec::new(),
+            strong_counters: Vec::new(),
+            synergies: Vec::new(),
+            opgg_url: None,
+            source_note: None,
+            fetched_at_unix: 0,
+        }
+    }
+
+    #[test]
+    fn boots_go_after_first_item_never_last_with_core() {
+        // Forma OP.GG: núcleo en su orden y botas aparte.
+        let mut r = rec(vec![6631, 3153, 6333], Some(3047), Vec::new());
+        r.normalize_purchase_order();
+        assert_eq!(r.core_item_ids, vec![6631, 3153, 6333]);
+        assert_eq!(r.purchase_order_ids, vec![6631, 3047, 3153, 6333]);
+        let titles: Vec<&str> = r.purchase_blocks().iter().map(|b| b.title).collect();
+        assert_eq!(
+            titles,
+            vec![
+                "Inicio",
+                "Primer objeto",
+                "Botas",
+                "Núcleo",
+                "Situacionales"
+            ]
+        );
+    }
+
+    #[test]
+    fn legacy_boots_inside_core_are_extracted_and_reordered() {
+        // Caché antigua: botas añadidas al final del núcleo.
+        let mut r = rec(vec![6631, 3153, 6333, 3047], None, Vec::new());
+        r.normalize_purchase_order();
+        assert_eq!(r.boots_item_id, Some(3047));
+        assert_eq!(r.purchase_order_ids, vec![6631, 3047, 3153, 6333]);
+    }
+
+    #[test]
+    fn local_sequence_boots_first_is_respected() {
+        // El colector observó botas antes del primer objeto: se respeta.
+        let mut r = rec(vec![6631, 3153], Some(3047), vec![3047, 6631, 3153]);
+        r.normalize_purchase_order();
+        assert_eq!(r.purchase_order_ids, vec![3047, 6631, 3153]);
+        let titles: Vec<&str> = r.purchase_blocks().iter().map(|b| b.title).collect();
+        assert_eq!(
+            titles,
+            vec![
+                "Inicio",
+                "Botas",
+                "Primer objeto",
+                "Núcleo",
+                "Situacionales"
+            ]
+        );
+    }
 }

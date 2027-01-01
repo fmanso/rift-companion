@@ -1,13 +1,19 @@
-// Rift Companion — interfaz Slint.
-// Tema oscuro azul marino con acentos dorado/teal de inspiración hextech,
-// sin usar ningún asset de Riot: los iconos vienen de Data Dragon.
+// Rift Companion — interfaz Slint (rediseño UX v0.7).
+//
+// Tres secciones con una tarea cada una:
+//   Partida  — selección en vivo: build de un vistazo y un botón, Aplicar.
+//   Progreso — sesión, LP, pool y última partida.
+//   Ajustes  — Riot, colector, preferencias y acerca de.
+// Tema oscuro azul marino con acentos dorado/teal; sin assets de Riot:
+// los iconos vienen de Data Dragon.
 
-import { ComboBox, ScrollView, CheckBox, LineEdit, TextEdit } from "std-widgets.slint";
+import { ComboBox, ScrollView, CheckBox, LineEdit, TextEdit, Palette } from "std-widgets.slint";
 
 export struct IconItem {
     icon: image,
     label: string,
     has-icon: bool,
+    step: string,
 }
 
 export struct MatchupItem {
@@ -18,42 +24,254 @@ export struct MatchupItem {
     highlighted: bool,
 }
 
-component Card inherits Rectangle {
-    background: #101e33;
-    border-color: #c8aa6e33;
-    border-width: 1px;
-    border-radius: 14px;
-    drop-shadow-blur: 18px;
-    drop-shadow-color: #00000066;
-    drop-shadow-offset-y: 4px;
+// ---------------------------------------------------------------------------
+// Sistema visual: un solo sitio para colores, radios y escala tipográfica.
+// ---------------------------------------------------------------------------
+global Theme {
+    out property <color> bg: #081120;
+    out property <color> surface: #0e1c30;
+    out property <color> surface-2: #13263f;
+    out property <color> border: #c8aa6e2e;
+    out property <color> text: #e8eef7;
+    out property <color> text-2: #a9bcd4;
+    out property <color> text-3: #7186a3;
+    out property <color> gold: #c8aa6e;
+    out property <color> gold-soft: #f0e6d2;
+    out property <color> teal: #0ac8b9;
+    out property <color> success: #2fbf8f;
+    out property <color> warning: #e8b34b;
+    out property <color> error: #e05252;
+    out property <length> radius: 14px;
+    out property <length> radius-s: 9px;
+}
+
+// Escala tipográfica: título 26 / sección 15 / cuerpo 13 / pie 11.
+component Title inherits Text {
+    color: Theme.text;
+    font-size: 26px;
+    font-weight: 800;
+    overflow: elide;
 }
 
 component SectionTitle inherits Text {
-    color: #c8aa6e;
-    font-size: 12px;
+    color: Theme.gold-soft;
+    font-size: 15px;
     font-weight: 700;
-    letter-spacing: 1.6px;
+    overflow: elide;
 }
 
-component MutedText inherits Text {
-    color: #9db2ce;
+component Label inherits Text {
+    color: Theme.gold;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 1.4px;
+    overflow: elide;
+}
+
+component Body inherits Text {
+    color: Theme.text;
     font-size: 13px;
     wrap: word-wrap;
 }
 
-component IconChip inherits VerticalLayout {
+component Muted inherits Text {
+    color: Theme.text-2;
+    font-size: 13px;
+    wrap: word-wrap;
+}
+
+component Caption inherits Text {
+    color: Theme.text-3;
+    font-size: 11px;
+    wrap: word-wrap;
+}
+
+component Card inherits Rectangle {
+    in property <length> pad: 16px;
+    background: Theme.surface;
+    border-color: Theme.border;
+    border-width: 1px;
+    border-radius: Theme.radius;
+    VerticalLayout {
+        padding: root.pad;
+        spacing: 12px;
+        alignment: start;
+        @children
+    }
+}
+
+component Divider inherits Rectangle {
+    height: 1px;
+    background: Theme.border;
+}
+
+component PrimaryButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> enabled: true;
+    callback clicked();
+    height: 52px;
+    border-radius: 12px;
+    background: root.enabled
+        ? (touch.has-hover ? @linear-gradient(90deg, #d8bc82, #f7efdb)
+                           : @linear-gradient(90deg, #c8aa6e, #f0e6d2))
+        : #2c3a50;
+    Text {
+        text: root.label;
+        overflow: elide;
+        color: root.enabled ? #0a1428 : Theme.text-3;
+        font-size: 16px;
+        font-weight: 800;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
+        mouse-cursor: root.enabled ? pointer : default;
+    }
+}
+
+component SecondaryButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> enabled: true;
+    in property <bool> danger: false;
+    callback clicked();
+    height: 38px;
+    border-radius: Theme.radius-s;
+    border-width: 1px;
+    border-color: root.danger ? #e0525266 : #0ac8b955;
+    background: touch.has-hover && root.enabled
+        ? (root.danger ? #e0525222 : #0ac8b922) : transparent;
+    opacity: root.enabled ? 1.0 : 0.45;
+    Text {
+        text: root.label;
+        overflow: elide;
+        color: root.danger ? #ff9d9d : Theme.teal;
+        font-size: 13px;
+        font-weight: 700;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
+        mouse-cursor: root.enabled ? pointer : default;
+    }
+}
+
+component SegmentedButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    callback clicked();
+    height: 34px;
+    border-radius: 8px;
+    background: root.active ? Theme.surface-2 : transparent;
+    border-width: 1px;
+    border-color: root.active ? Theme.gold : transparent;
+    Text {
+        text: root.label;
+        overflow: elide;
+        color: root.active ? Theme.gold-soft : Theme.text-2;
+        font-size: 13px;
+        font-weight: 700;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    TouchArea {
+        clicked => { root.clicked(); }
+        mouse-cursor: pointer;
+    }
+}
+
+component Badge inherits Rectangle {
+    in property <string> label;
+    in property <color> accent: Theme.teal;
+    width: badge-text.preferred-width + 18px;
+    height: 24px;
+    border-radius: 12px;
+    background: #0ac8b91a;
+    border-width: 1px;
+    border-color: root.accent;
+    badge-text := Text {
+        text: root.label;
+        color: root.accent;
+        font-size: 12px;
+        font-weight: 700;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+// Sección plegable: el detalle vive aquí, no en la vista principal.
+component Collapsible inherits VerticalLayout {
+    in property <string> title;
+    in-out property <bool> expanded: false;
+    spacing: 8px;
+    Rectangle {
+        height: 30px;
+        border-radius: 8px;
+        background: header-touch.has-hover ? #ffffff0d : transparent;
+        HorizontalLayout {
+            padding-left: 4px;
+            padding-right: 4px;
+            spacing: 8px;
+            Label {
+                text: root.title;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+            Text {
+                text: root.expanded ? "−" : "+";
+                color: Theme.teal;
+                font-size: 17px;
+                font-weight: 700;
+                vertical-alignment: center;
+            }
+        }
+        header-touch := TouchArea {
+            clicked => { root.expanded = !root.expanded; }
+            mouse-cursor: pointer;
+        }
+    }
+    VerticalLayout {
+        visible: root.expanded;
+        spacing: 8px;
+        @children
+    }
+}
+
+component EmptyState inherits VerticalLayout {
+    in property <string> title;
+    in property <string> body;
+    spacing: 4px;
+    alignment: center;
+    Text {
+        text: root.title;
+        color: Theme.text-2;
+        font-size: 14px;
+        font-weight: 700;
+        horizontal-alignment: center;
+        wrap: word-wrap;
+    }
+    Caption {
+        text: root.body;
+        horizontal-alignment: center;
+    }
+}
+
+// Icono con nombre corto debajo (runas, hechizos, objetos).
+component IconTile inherits VerticalLayout {
     in property <IconItem> item;
-    width: 68px;
+    width: 58px;
     spacing: 4px;
     alignment: start;
-
     Rectangle {
-        width: 46px;
-        height: 46px;
+        width: 44px;
+        height: 44px;
         x: (parent.width - self.width) / 2;
         border-radius: 10px;
         border-width: 1px;
-        border-color: #c8aa6e55;
+        border-color: Theme.border;
         background: #0a2a3a;
         clip: true;
         if root.item.has-icon: Image {
@@ -64,8 +282,8 @@ component IconChip inherits VerticalLayout {
         }
         if !root.item.has-icon: Text {
             text: "?";
-            color: #0ac8b9;
-            font-size: 20px;
+            color: Theme.teal;
+            font-size: 18px;
             font-weight: 700;
             horizontal-alignment: center;
             vertical-alignment: center;
@@ -73,138 +291,254 @@ component IconChip inherits VerticalLayout {
     }
     Text {
         text: root.item.label;
-        color: #d7e3f4;
+        color: Theme.text-2;
         font-size: 10px;
         horizontal-alignment: center;
         wrap: word-wrap;
     }
 }
 
-component ItemRow inherits VerticalLayout {
+component ItemGroup inherits VerticalLayout {
     in property <string> title;
     in property <[IconItem]> items;
-    spacing: 6px;
-
-    SectionTitle { text: root.title; }
-    if root.items.length == 0: MutedText { text: "Sin datos todavía."; }
+    spacing: 8px;
+    Label { text: root.title; }
+    if root.items.length == 0: Caption { text: "Sin datos."; }
     HorizontalLayout {
-        spacing: 8px;
+        spacing: 6px;
         alignment: start;
-        for item in root.items: IconChip { item: item; }
+        for item in root.items: IconTile { item: item; }
     }
 }
 
-component MatchupChip inherits VerticalLayout {
-    in property <MatchupItem> item;
-    width: 76px;
-    spacing: 4px;
-    alignment: start;
-
-    Rectangle {
-        width: 50px;
-        height: 50px;
-        x: (parent.width - self.width) / 2;
-        border-radius: 10px;
-        border-width: root.item.highlighted ? 2px : 1px;
-        border-color: root.item.highlighted ? #e05252 : #c8aa6e55;
-        background: root.item.highlighted ? #3a1420 : #0a2a3a;
-        clip: true;
-        if root.item.has-icon: Image {
-            source: root.item.icon;
-            width: parent.width;
-            height: parent.height;
-            image-fit: cover;
+// Secuencia de compra numerada: primer objeto, botas, resto del núcleo.
+// Cada paso es una fila con su número; los situacionales van aparte
+// como opciones, sin número.
+component PurchaseSequence inherits VerticalLayout {
+    in property <[IconItem]> items;
+    spacing: 6px;
+    Label { text: "ORDEN DE COMPRA"; }
+    if root.items.length == 0: Caption { text: "Sin datos."; }
+    for item in root.items: HorizontalLayout {
+        spacing: 12px;
+        Rectangle {
+            width: 26px;
+            height: 26px;
+            y: 9px;
+            border-radius: 13px;
+            border-width: 1px;
+            border-color: Theme.gold;
+            background: #c8aa6e1a;
+            Text {
+                text: item.step;
+                color: Theme.gold;
+                font-size: 13px;
+                font-weight: 800;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
         }
-        if !root.item.has-icon: Text {
-            text: "?";
-            color: #0ac8b9;
-            font-size: 20px;
-            font-weight: 700;
-            horizontal-alignment: center;
+        Rectangle {
+            width: 44px;
+            height: 44px;
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: Theme.border;
+            background: #0a2a3a;
+            clip: true;
+            if item.has-icon: Image {
+                source: item.icon;
+                width: parent.width;
+                height: parent.height;
+                image-fit: cover;
+            }
+            if !item.has-icon: Text {
+                text: "?";
+                color: Theme.teal;
+                font-size: 18px;
+                font-weight: 700;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+        Text {
+            text: item.label;
+            color: Theme.text;
+            font-size: 14px;
+            font-weight: 600;
             vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
         }
-    }
-    Text {
-        text: root.item.label;
-        color: root.item.highlighted ? #ffb3b3 : #d7e3f4;
-        font-size: 10px;
-        font-weight: root.item.highlighted ? 800 : 400;
-        horizontal-alignment: center;
-        wrap: word-wrap;
-    }
-    Text {
-        text: root.item.detail;
-        color: #9db2ce;
-        font-size: 10px;
-        horizontal-alignment: center;
-        wrap: word-wrap;
     }
 }
 
-component MatchupRow inherits VerticalLayout {
+// Runas en dos filas: principal (4) y secundaria + estadísticas (5).
+component RuneRows inherits VerticalLayout {
+    in property <[IconItem]> primary;
+    in property <[IconItem]> secondary;
+    spacing: 8px;
+    Label { text: "RUNAS"; }
+    HorizontalLayout {
+        spacing: 6px;
+        alignment: start;
+        for item in root.primary: IconTile { item: item; }
+    }
+    HorizontalLayout {
+        spacing: 6px;
+        alignment: start;
+        for item in root.secondary: IconTile { item: item; }
+    }
+}
+
+// Lista vertical de matchups: icono, nombre y cifra a la derecha.
+component MatchupList inherits VerticalLayout {
     in property <string> title;
     in property <[MatchupItem]> items;
     spacing: 6px;
+    Label { text: root.title; }
+    if root.items.length == 0: Caption { text: "Sin datos."; }
+    for item in root.items: Rectangle {
+        height: 42px;
+        border-radius: Theme.radius-s;
+        background: item.highlighted ? #3a1420 : transparent;
+        border-width: item.highlighted ? 1px : 0px;
+        border-color: Theme.error;
+        HorizontalLayout {
+            padding-left: 6px;
+            padding-right: 8px;
+            spacing: 10px;
+            Rectangle {
+                width: 32px;
+                height: 32px;
+                y: 5px;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: item.highlighted ? Theme.error : Theme.border;
+                background: #0a2a3a;
+                clip: true;
+                if item.has-icon: Image {
+                    source: item.icon;
+                    width: parent.width;
+                    height: parent.height;
+                    image-fit: cover;
+                }
+                if !item.has-icon: Text {
+                    text: "?";
+                    color: Theme.teal;
+                    font-size: 14px;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+            Text {
+                text: item.label;
+                color: item.highlighted ? #ffb3b3 : Theme.text;
+                font-size: 13px;
+                font-weight: item.highlighted ? 800 : 600;
+                vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: 1;
+            }
+            Text {
+                text: item.detail;
+                color: Theme.text-2;
+                font-size: 12px;
+                vertical-alignment: center;
+            }
+        }
+    }
+}
 
-    SectionTitle { text: root.title; }
-    if root.items.length == 0: MutedText { text: "Sin datos todavía."; }
+// Iconos de navegación dibujados: rombo (Partida), barras (Progreso),
+// deslizadores (Ajustes). Sin emojis.
+component NavIcon inherits Rectangle {
+    in property <int> kind;
+    in property <bool> active: false;
+    width: 22px;
+    height: 22px;
+    property <color> ink: root.active ? Theme.gold : Theme.text-3;
+    if root.kind == 0: Rectangle {
+        width: 13px;
+        height: 13px;
+        x: 4.5px;
+        y: 4.5px;
+        border-width: 2px;
+        border-color: root.ink;
+        background: root.active ? #c8aa6e33 : transparent;
+        transform-rotation: 45deg;
+    }
+    if root.kind == 1: Rectangle {
+        width: 4px; height: 8px; x: 2px; y: 12px;
+        background: root.ink; border-radius: 1px;
+    }
+    if root.kind == 1: Rectangle {
+        width: 4px; height: 13px; x: 9px; y: 7px;
+        background: root.ink; border-radius: 1px;
+    }
+    if root.kind == 1: Rectangle {
+        width: 4px; height: 18px; x: 16px; y: 2px;
+        background: root.ink; border-radius: 1px;
+    }
+    if root.kind == 2: Rectangle {
+        width: 18px; height: 2px; x: 2px; y: 5px;
+        background: root.ink; border-radius: 1px;
+    }
+    if root.kind == 2: Rectangle {
+        width: 18px; height: 2px; x: 2px; y: 15px;
+        background: root.ink; border-radius: 1px;
+    }
+    if root.kind == 2: Rectangle {
+        width: 7px; height: 7px; x: 12px; y: 2.5px;
+        border-radius: 3.5px; background: root.ink;
+    }
+    if root.kind == 2: Rectangle {
+        width: 7px; height: 7px; x: 4px; y: 12.5px;
+        border-radius: 3.5px; background: root.ink;
+    }
+}
+
+component NavItem inherits Rectangle {
+    in property <string> label;
+    in property <int> kind;
+    in property <bool> active: false;
+    in property <bool> dot: false;
+    callback clicked();
+    height: 46px;
+    border-radius: 11px;
+    background: root.active ? Theme.surface-2
+        : (touch.has-hover ? #ffffff0d : transparent);
+    border-width: root.active ? 1px : 0px;
+    border-color: Theme.border;
     HorizontalLayout {
-        spacing: 8px;
-        alignment: start;
-        for item in root.items: MatchupChip { item: item; }
+        padding-left: 14px;
+        padding-right: 12px;
+        spacing: 12px;
+        NavIcon {
+            kind: root.kind;
+            active: root.active;
+            y: 12px;
+        }
+        Text {
+            text: root.label;
+            color: root.active ? Theme.gold-soft : Theme.text-2;
+            font-size: 15px;
+            font-weight: root.active ? 800 : 600;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+        }
+        if root.dot: Rectangle {
+            width: 8px;
+            height: 8px;
+            y: 19px;
+            border-radius: 4px;
+            background: Theme.teal;
+        }
     }
-}
-
-component GoldButton inherits Rectangle {
-    in property <string> label;
-    in property <bool> enabled: true;
-    callback clicked();
-    height: 48px;
-    border-radius: 12px;
-    background: root.enabled ? @linear-gradient(90deg, #c8aa6e, #f0e6d2) : #3a465c;
-    opacity: root.enabled ? 1.0 : 0.55;
-    animate background { duration: 150ms; }
-
-    Text {
-        text: root.label;
-        overflow: elide;
-        color: #0a1428;
-        font-size: 16px;
-        font-weight: 800;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-    }
-    TouchArea {
-        enabled: root.enabled;
+    touch := TouchArea {
         clicked => { root.clicked(); }
-        mouse-cursor: root.enabled ? pointer : default;
-    }
-}
-
-component GhostButton inherits Rectangle {
-    in property <string> label;
-    in property <bool> enabled: true;
-    callback clicked();
-    height: 36px;
-    border-radius: 10px;
-    border-width: 1px;
-    border-color: #0ac8b966;
-    background: #0ac8b914;
-    opacity: root.enabled ? 1.0 : 0.45;
-
-    Text {
-        text: root.label;
-        overflow: elide;
-        color: #0ac8b9;
-        font-size: 13px;
-        font-weight: 700;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-    }
-    TouchArea {
-        enabled: root.enabled;
-        clicked => { root.clicked(); }
-        mouse-cursor: root.enabled ? pointer : default;
+        mouse-cursor: pointer;
     }
 }
 
@@ -217,55 +551,42 @@ component WindowButton inherits Rectangle {
     height: 34px;
     border-radius: 8px;
     background: touch.has-hover ? (root.kind == 2 ? #c42b1c : #ffffff1f) : transparent;
-
     if root.kind == 0: Rectangle {
-        width: 12px;
-        height: 2px;
+        width: 12px; height: 2px;
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2 + 4px;
-        background: #d7e3f4;
+        background: Theme.text;
     }
     if root.kind == 1 && !root.maximized: Rectangle {
-        width: 11px;
-        height: 11px;
+        width: 11px; height: 11px;
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
-        border-width: 2px;
-        border-color: #d7e3f4;
-        background: transparent;
+        border-width: 2px; border-color: Theme.text; background: transparent;
     }
     if root.kind == 1 && root.maximized: Rectangle {
-        width: 10px;
-        height: 10px;
+        width: 10px; height: 10px;
         x: (parent.width - self.width) / 2 + 2px;
         y: (parent.height - self.height) / 2 - 2px;
-        border-width: 2px;
-        border-color: #d7e3f4;
-        background: transparent;
+        border-width: 2px; border-color: Theme.text; background: transparent;
     }
     if root.kind == 1 && root.maximized: Rectangle {
-        width: 10px;
-        height: 10px;
+        width: 10px; height: 10px;
         x: (parent.width - self.width) / 2 - 2px;
         y: (parent.height - self.height) / 2 + 2px;
-        border-width: 2px;
-        border-color: #d7e3f4;
-        background: #0d1b31;
+        border-width: 2px; border-color: Theme.text; background: Theme.bg;
     }
     if root.kind == 2: Rectangle {
-        width: 14px;
-        height: 2px;
+        width: 14px; height: 2px;
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
-        background: touch.has-hover ? #ffffff : #d7e3f4;
+        background: touch.has-hover ? #ffffff : Theme.text;
         transform-rotation: 45deg;
     }
     if root.kind == 2: Rectangle {
-        width: 14px;
-        height: 2px;
+        width: 14px; height: 2px;
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
-        background: touch.has-hover ? #ffffff : #d7e3f4;
+        background: touch.has-hover ? #ffffff : Theme.text;
         transform-rotation: -45deg;
     }
     touch := TouchArea {
@@ -273,20 +594,59 @@ component WindowButton inherits Rectangle {
     }
 }
 
+component AlertBanner inherits Rectangle {
+    in property <string> title;
+    in property <string> body: "";
+    in property <bool> is-error: false;
+    border-radius: Theme.radius;
+    border-width: 1px;
+    border-color: root.is-error ? Theme.error : Theme.warning;
+    background: root.is-error ? #3a1420 : #2e2410;
+    HorizontalLayout {
+        padding: 14px;
+        spacing: 12px;
+        Rectangle {
+            width: 10px;
+            height: 10px;
+            y: 5px;
+            border-radius: 5px;
+            background: root.is-error ? Theme.error : Theme.warning;
+        }
+        VerticalLayout {
+            spacing: 2px;
+            horizontal-stretch: 1;
+            Text {
+                text: root.title;
+                color: root.is-error ? #ffb3b3 : #f0d9a0;
+                font-size: 14px;
+                font-weight: 800;
+                wrap: word-wrap;
+            }
+            if root.body != "": Muted { text: root.body; }
+        }
+    }
+}
+
 export component AppWindow inherits Window {
     title: "Rift Companion";
-    // Icono de ventana: barra de tareas y Alt-Tab en Windows.
     icon: @image-url("../../../assets/icon.png");
     preferred-width: 1180px;
     preferred-height: 800px;
-    min-width: 1020px;
+    min-width: 980px;
     min-height: 640px;
-    // Sin barra de ventana de Windows: barra propia integrada, arrastre
-    // con WindowMoveArea y redimensión por los bordes (winit).
     no-frame: true;
     resize-border-width: 6px;
     background: transparent;
     default-font-family: "Segoe UI";
+
+    init => { Palette.color-scheme = ColorScheme.dark; }
+
+    // Navegación: 0 Partida, 1 Progreso, 2 Ajustes.
+    in-out property <int> current-tab: 0;
+    property <bool> show-source-detail: false;
+    property <bool> show-draft-detail: false;
+    property <bool> show-synergies: false;
+    property <bool> show-skill-sequence: false;
 
     in property <string> connection-status: "Buscando el cliente de League…";
     in property <bool> client-connected: false;
@@ -312,7 +672,6 @@ export component AppWindow inherits Window {
     in-out property <string> selected-champion-name: "";
     in-out property <string> selected-role-name: "";
 
-    // Ajustes de la API de Riot y colector (v0.3/v0.4)
     in-out property <bool> show-settings: false;
     in-out property <bool> show-collector: false;
     in-out property <string> api-key-input: "";
@@ -333,7 +692,6 @@ export component AppWindow inherits Window {
     in property <[string]> division-names;
     in property <[string]> collector-mode-names;
 
-    // Tarjeta personal, fuente/contraste y postpartida
     in property <string> personal-text: "";
     in property <string> source-note: "";
     in property <bool> has-contrast: false;
@@ -342,7 +700,6 @@ export component AppWindow inherits Window {
     in property <bool> show-postgame: false;
     in property <string> postgame-text: "";
 
-    // Sesión, LP, panel de pool y guardarraíl (v0.6)
     in property <string> guardrail-alert: "";
     in property <string> session-text: "";
     in property <[string]> session-lines;
@@ -356,7 +713,6 @@ export component AppWindow inherits Window {
     in-out property <string> guardrail-loss-input: "0";
     in-out property <string> guardrail-games-input: "0";
 
-    // Asistente de draft y build situacional (v0.5)
     in-out property <bool> auto-apply: false;
     in property <bool> show-draft: false;
     in property <string> draft-phase-label: "";
@@ -372,9 +728,11 @@ export component AppWindow inherits Window {
     in property <[string]> role-names;
     in property <[string]> enemy-picks;
     in property <[IconItem]> rune-items;
+    in property <[IconItem]> rune-primary-items;
+    in property <[IconItem]> rune-secondary-items;
     in property <[IconItem]> spell-items;
     in property <[IconItem]> starter-items;
-    in property <[IconItem]> core-items;
+    in property <[IconItem]> purchase-items;
     in property <[IconItem]> situational-items;
     in property <[MatchupItem]> weak-counters;
     in property <[MatchupItem]> strong-counters;
@@ -405,46 +763,63 @@ export component AppWindow inherits Window {
     callback session-mode-selected(string);
     callback save-guardrail-clicked();
 
-    // Contenedor raíz: esquinas redondeadas sobre fondo transparente.
+    // «Configurar clave» y los avisos del colector piden abrir ajustes:
+    // en el rediseño eso es ir a la pestaña Ajustes.
+    changed show-settings => {
+        if (root.show-settings) {
+            root.current-tab = 2;
+            root.show-settings = false;
+        }
+    }
+    changed show-collector => {
+        if (root.show-collector) {
+            root.current-tab = 2;
+            root.show-collector = false;
+        }
+    }
+
     Rectangle {
-        background: @linear-gradient(160deg, #0a1428 0%, #0d1b31 55%, #08222e 100%);
+        background: @linear-gradient(160deg, #081120 0%, #0c1a2e 55%, #07202b 100%);
         border-radius: root.maximized ? 0px : 16px;
         border-width: root.maximized ? 0px : 1px;
-        border-color: #c8aa6e44;
+        border-color: Theme.border;
         clip: true;
 
         VerticalLayout {
             // Barra de título propia: arrastrable, doble clic maximiza.
             HorizontalLayout {
-                height: 42px;
-                padding-left: 16px;
+                height: 44px;
+                padding-left: 14px;
                 padding-right: 6px;
                 spacing: 10px;
-
                 WindowMoveArea {
                     horizontal-stretch: 1;
                     HorizontalLayout {
                         spacing: 10px;
                         alignment: start;
-                        Rectangle {
-                            width: 10px;
-                            height: 10px;
-                            y: 16px;
-                            border-radius: 5px;
-                            background: root.client-connected ? #0ac8b9 : #e05252;
+                        Image {
+                            source: @image-url("../../../assets/icon.png");
+                            width: 24px;
+                            height: 24px;
+                            y: 10px;
                         }
                         Text {
                             text: "Rift Companion";
-                            color: #f0e6d2;
+                            color: Theme.gold-soft;
                             font-size: 14px;
                             font-weight: 800;
-                            letter-spacing: 1px;
+                            letter-spacing: 0.6px;
                             vertical-alignment: center;
                         }
-                        Text {
-                            text: root.draft-phase-label != "" ? root.draft-phase-label : root.phase-label;
-                            color: #9db2ce;
-                            font-size: 12px;
+                        if root.queue-label != "": Badge {
+                            label: root.queue-label;
+                            y: 10px;
+                        }
+                        if root.draft-phase-label != "" && root.show-draft: Text {
+                            text: root.draft-phase-label;
+                            color: Theme.teal;
+                            font-size: 13px;
+                            font-weight: 700;
                             vertical-alignment: center;
                         }
                     }
@@ -454,650 +829,676 @@ export component AppWindow inherits Window {
                 }
                 WindowButton {
                     kind: 0;
-                    y: 4px;
+                    y: 5px;
                     clicked => { root.minimized = true; }
                 }
                 WindowButton {
                     kind: 1;
                     maximized: root.maximized;
-                    y: 4px;
+                    y: 5px;
                     clicked => { root.maximized = !root.maximized; }
                 }
                 WindowButton {
                     kind: 2;
-                    y: 4px;
+                    y: 5px;
                     clicked => { root.close(); }
                 }
             }
 
-    HorizontalLayout {
-        padding: 18px;
-        padding-top: 6px;
-        spacing: 16px;
-
-        // Columna izquierda: marca, conexión, selección manual, ajustes
-        // de Riot y colector. Con scroll: ya no cabe todo a la vez.
-        ScrollView {
-            width: 340px;
-            horizontal-scrollbar-policy: always-off;
-            VerticalLayout {
-            width: 318px;
-            spacing: 14px;
-            alignment: start;
-
-            VerticalLayout {
-                spacing: 2px;
-                Text {
-                    text: "RIFT COMPANION";
-                    color: #f0e6d2;
-                    font-size: 24px;
-                    font-weight: 800;
-                    letter-spacing: 2px;
-                }
-                Text {
-                    text: "Tu build, lista en selección de campeón";
-                    color: #0ac8b9;
-                    font-size: 13px;
-                }
-            }
-
-            Card {
-                VerticalLayout {
-                    padding: 14px;
-                    spacing: 8px;
-                    SectionTitle { text: "CLIENTE DE LEAGUE"; }
-                    HorizontalLayout {
-                        spacing: 8px;
-                        alignment: start;
-                        Rectangle {
-                            width: 10px;
-                            height: 10px;
-                            y: 5px;
-                            border-radius: 5px;
-                            background: root.client-connected ? #0ac8b9 : #e05252;
-                        }
-                        MutedText { text: root.connection-status; horizontal-stretch: 1; }
-                    }
-                    if root.phase-label != "": MutedText { text: root.phase-label; }
-                    if root.queue-label != "": MutedText { text: root.queue-label; }
-                }
-            }
-
-            Card {
-                VerticalLayout {
-                    padding: 14px;
-                    spacing: 10px;
-                    SectionTitle { text: "SELECCIÓN MANUAL"; }
-                    CheckBox {
-                        min-width: 0px;
-                        text: "Usar selección manual";
-                        checked <=> root.manual-mode;
-                        toggled => { root.manual-mode-changed(root.manual-mode); }
-                    }
-                    MutedText {
-                        text: "Para probar sin entrar en selección, o si el cliente no detecta tu pick.";
-                    }
-                    ComboBox {
-                        min-width: 0px;
-                        model: root.champion-names;
-                        enabled: root.manual-mode;
-                        current-value <=> root.selected-champion-name;
-                        selected(value) => { root.champion-selected(value); }
-                    }
-                    ComboBox {
-                        min-width: 0px;
-                        model: root.role-names;
-                        enabled: root.manual-mode;
-                        current-value <=> root.selected-role-name;
-                        selected(value) => { root.role-selected(value); }
-                    }
-                    GhostButton {
-                        label: "Actualizar recomendación";
-                        clicked => { root.refresh-clicked(); }
-                    }
-                }
-            }
-
-            Card {
-                VerticalLayout {
-                    padding: 14px;
-                    spacing: 8px;
-                    SectionTitle { text: "APLICACIÓN"; }
-                    CheckBox {
-                        min-width: 0px;
-                        text: "Aplicar automáticamente";
-                        checked <=> root.auto-apply;
-                        toggled => { root.auto-apply-changed(root.auto-apply); }
-                    }
-                    MutedText {
-                        text: "En selección ranked, aplica runas, hechizos e item set en cuanto la recomendación esté lista, una vez por campeón. Nunca en baneos ni fuera de Rankeds.";
-                    }
-                }
-            }
-
-            Card {
-                VerticalLayout {
-                    padding: 14px;
-                    spacing: 8px;
-                    SectionTitle { text: "GUARDARRAÍL"; }
-                    MutedText {
-                        text: "Aviso en la app, una vez por día, sin sonidos ni bloqueos. 0 = apagado.";
-                    }
-                    HorizontalLayout {
-                        spacing: 8px;
-                        VerticalLayout {
-                            horizontal-stretch: 1;
-                            spacing: 4px;
-                            MutedText { text: "Derrotas seguidas"; }
-                            LineEdit {
-                                min-width: 0px;
-                                text <=> root.guardrail-loss-input;
-                                placeholder-text: "0";
-                            }
-                        }
-                        VerticalLayout {
-                            horizontal-stretch: 1;
-                            spacing: 4px;
-                            MutedText { text: "Partidas hoy"; }
-                            LineEdit {
-                                min-width: 0px;
-                                text <=> root.guardrail-games-input;
-                                placeholder-text: "0";
-                            }
-                        }
-                    }
-                    GhostButton {
-                        label: "Guardar guardarraíl";
-                        clicked => { root.save-guardrail-clicked(); }
-                    }
-                }
-            }
-
-            GhostButton {
-                label: root.show-settings ? "Ocultar ajustes de Riot" : "Ajustes de la API de Riot";
-                clicked => { root.show-settings = !root.show-settings; }
-            }
-
-            if root.show-settings: Card {
-                VerticalLayout {
-                    padding: 14px;
-                    spacing: 10px;
-                    SectionTitle { text: "API OFICIAL DE RIOT"; }
-                    MutedText {
-                        text: root.has-api-key
-                            ? "Clave guardada en el almacén de credenciales del sistema."
-                            : "Sin clave: la app funciona como siempre, sin tu capa personal ni colector.";
-                    }
-                    LineEdit {
-                        min-width: 0px;
-                        placeholder-text: "Clave de Riot (RGAPI-…)";
-                        input-type: password;
-                        text <=> root.api-key-input;
-                    }
-                    MutedText { text: "Plataforma (se autodetecta del cliente al probar conexión):"; }
-                    ComboBox {
-                        min-width: 0px;
-                        model: root.platform-names;
-                        current-value <=> root.selected-platform-name;
-                        selected(value) => { root.platform-selected(value); }
-                    }
-                    MutedText { text: "Riot ID manual (respaldo sin cliente abierto):"; }
-                    HorizontalLayout {
-                        spacing: 8px;
-                        LineEdit {
-                            min-width: 0px;
-                            horizontal-stretch: 1;
-                            placeholder-text: "Nombre";
-                            text <=> root.riot-id-name;
-                        }
-                        LineEdit {
-                            width: 84px;
-                            placeholder-text: "TAG";
-                            text <=> root.riot-id-tag;
-                        }
-                    }
-                    GhostButton {
-                        label: "Guardar clave";
-                        clicked => { root.save-api-key-clicked(); }
-                    }
-                    GhostButton {
-                        label: "Probar conexión";
-                        clicked => { root.test-connection-clicked(); }
-                    }
-                    if root.has-api-key: GhostButton {
-                        label: "Borrar clave guardada";
-                        clicked => { root.delete-api-key-clicked(); }
-                    }
-                    if root.settings-status != "": MutedText { text: root.settings-status; }
-                }
-            }
-
-            GhostButton {
-                label: root.show-collector ? "Ocultar colector local" : "Colector local (tu pool)";
-                clicked => { root.show-collector = !root.show-collector; }
-            }
-
-            if root.show-collector: Card {
-                VerticalLayout {
-                    padding: 14px;
-                    spacing: 10px;
-                    SectionTitle { text: "COLECTOR LOCAL"; }
-                    MutedText {
-                        text: "Muestrea partidas ranked de tu bracket para tu pool. Solo arranca cuando lo pulsas; todo queda en tu equipo.";
-                    }
-                    MutedText { text: "Tu pool, un campeón por línea (Campeón Rol):"; }
-                    TextEdit {
-                        min-width: 0px;
-                        height: 96px;
-                        text <=> root.pool-text;
-                    }
-                    GhostButton {
-                        label: "Guardar pool";
-                        clicked => { root.save-pool-clicked(); }
-                    }
-                    GhostButton {
-                        label: "Proponer desde mi maestría";
-                        clicked => { root.propose-pool-clicked(); }
-                    }
-                    MutedText { text: root.collector-bracket-label; }
-                    HorizontalLayout {
-                        spacing: 8px;
-                        ComboBox {
-                            min-width: 0px;
-                            horizontal-stretch: 1;
-                            model: root.tier-names;
-                            current-value <=> root.selected-tier-name;
-                            selected(value) => { root.tier-selected(value); }
-                        }
-                        ComboBox {
-                            width: 72px;
-                            model: root.division-names;
-                            current-value <=> root.selected-division-name;
-                            selected(value) => { root.division-selected(value); }
-                        }
-                    }
-                    ComboBox {
-                        min-width: 0px;
-                        model: root.collector-mode-names;
-                        current-value <=> root.selected-collector-mode-name;
-                        selected(value) => { root.collector-mode-selected(value); }
-                    }
-                    if !root.collector-running: GoldButton {
-                        height: 40px;
-                        label: "Iniciar colector";
-                        clicked => { root.collector-start-clicked(); }
-                    }
-                    if root.collector-running: GhostButton {
-                        label: "Detener colector";
-                        clicked => { root.collector-stop-clicked(); }
-                    }
-                    if root.collector-status != "": MutedText { text: root.collector-status; }
-                }
-            }
-
-            Card {
-                VerticalLayout {
-                    padding: 14px;
-                    spacing: 8px;
-                    SectionTitle { text: "PICKS ENEMIGOS VISIBLES"; }
-                    if root.enemy-picks.length == 0: MutedText {
-                        text: "Ninguno todavía.";
-                    }
-                    for pick in root.enemy-picks: Text {
-                        text: "•  " + pick;
-                        color: #d7e3f4;
-                        font-size: 14px;
-                    }
-                }
-            }
-
-            GhostButton {
-                label: "Acerca de y atribuciones";
-                clicked => { root.about-clicked(); }
-            }
-            }
-        }
-
-        // Columna derecha: campeón y recomendación. Es la que encoge al
-        // redimensionar (min-width 0), el sidebar conserva su ancho.
-        VerticalLayout {
-            horizontal-stretch: 1;
-            min-width: 0px;
-            spacing: 14px;
-
-            Card {
-                HorizontalLayout {
-                    padding: 16px;
-                    spacing: 16px;
-                    alignment: start;
-
-                    Rectangle {
-                        width: 78px;
-                        height: 78px;
-                        border-radius: 16px;
-                        border-width: 2px;
-                        border-color: #c8aa6e;
-                        background: #0a2a3a;
-                        clip: true;
-                        if root.has-champion-icon: Image {
-                            source: root.champion-icon;
-                            width: parent.width;
-                            height: parent.height;
-                            image-fit: cover;
-                        }
-                        if !root.has-champion-icon: Text {
-                            text: root.champion-initial;
-                            color: #c8aa6e;
-                            font-size: 36px;
-                            font-weight: 800;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
-                    }
-
-                    VerticalLayout {
-                        spacing: 4px;
-                        alignment: center;
-                        Text {
-                            text: root.champion-name;
-                            color: #f0e6d2;
-                            font-size: 30px;
-                            font-weight: 800;
-                        }
-                        MutedText {
-                            text: root.role-label;
-                            font-size: 15px;
-                        }
-                        HorizontalLayout {
-                            spacing: 8px;
-                            alignment: start;
-                            if root.source-badge != "": Rectangle {
-                                width: badge-text.preferred-width + 20px;
-                                height: 24px;
-                                border-radius: 12px;
-                                background: #0ac8b922;
-                                border-width: 1px;
-                                border-color: #0ac8b9;
-                                badge-text := Text {
-                                    text: root.source-badge;
-                                    color: #0ac8b9;
-                                    font-size: 12px;
-                                    font-weight: 700;
-                                    horizontal-alignment: center;
-                                    vertical-alignment: center;
-                                }
-                            }
-                            if root.winrate-label != "": MutedText {
-                                text: root.winrate-label;
-                                vertical-alignment: center;
-                            }
-                        }
-                    }
-                }
-            }
-
-            if root.unsupported-mode: Rectangle {
-                border-radius: 14px;
-                border-width: 1px;
-                border-color: #e05252;
-                background: #3a1420;
-                HorizontalLayout {
-                    padding: 14px;
-                    spacing: 10px;
-                    Text {
-                        text: "✕";
-                        font-size: 18px;
-                        vertical-alignment: center;
-                    }
-                    VerticalLayout {
-                        spacing: 2px;
-                        Text {
-                            text: root.unsupported-message;
-                            color: #ffb3b3;
-                            font-size: 15px;
-                            font-weight: 800;
-                            wrap: word-wrap;
-                        }
-                        MutedText {
-                            text: "Rift Companion solo funciona en Ranked Solo/Dúo y Flex. En este modo no se piden recomendaciones y Aplicar está desactivado.";
-                        }
-                    }
-                }
-            }
-
-            Card {
+            HorizontalLayout {
                 vertical-stretch: 1;
-                ScrollView {
+                spacing: 0px;
+
+                // Navegación principal.
+                Rectangle {
+                    width: 184px;
+                    background: #060e1c88;
                     VerticalLayout {
                         padding: 16px;
-                        spacing: 16px;
+                        spacing: 8px;
                         alignment: start;
-
-                        if root.show-postgame: VerticalLayout {
-                            spacing: 6px;
-                            SectionTitle { text: "TU ÚLTIMA PARTIDA"; }
-                            MutedText {
-                                text: root.postgame-text;
-                                color: #d7e3f4;
-                                font-size: 14px;
+                        NavItem {
+                            label: "Partida";
+                            kind: 0;
+                            active: root.current-tab == 0;
+                            dot: root.show-draft && root.current-tab != 0;
+                            clicked => { root.current-tab = 0; }
+                        }
+                        NavItem {
+                            label: "Progreso";
+                            kind: 1;
+                            active: root.current-tab == 1;
+                            clicked => { root.current-tab = 1; }
+                        }
+                        NavItem {
+                            label: "Ajustes";
+                            kind: 2;
+                            active: root.current-tab == 2;
+                            clicked => { root.current-tab = 2; }
+                        }
+                        Rectangle { vertical-stretch: 1; }
+                        Divider { }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Rectangle {
+                                width: 9px;
+                                height: 9px;
+                                y: 4px;
+                                border-radius: 4.5px;
+                                background: root.client-connected ? Theme.success : Theme.error;
+                            }
+                            Caption {
+                                text: root.connection-status;
+                                horizontal-stretch: 1;
                             }
                         }
+                        if root.phase-label != "": Caption { text: root.phase-label; }
+                    }
+                }
+                Rectangle { width: 1px; background: Theme.border; }
 
-                        if root.show-draft: VerticalLayout {
-                            spacing: 10px;
-                            SectionTitle {
-                                text: "ASISTENTE DE DRAFT" + (root.draft-phase-label != "" ? " · " + root.draft-phase-label : "");
-                            }
-                            if root.draft-note != "": MutedText { text: root.draft-note; }
-                            MatchupRow { title: "BANEOS SUGERIDOS PARA TU POOL"; items: root.ban-suggestions; }
-                            VerticalLayout {
-                                spacing: 4px;
-                                SectionTitle { text: "TU POOL PARA ESTE ROL"; }
-                                if root.pick-ranking.length == 0: MutedText {
-                                    text: "Sin campeones de tu pool para este rol (o pool sin definir en el colector).";
-                                }
-                                for line in root.pick-ranking: MutedText {
-                                    text: line;
-                                    color: #d7e3f4;
-                                    font-size: 12px;
-                                }
-                            }
-                            VerticalLayout {
-                                spacing: 4px;
-                                SectionTitle { text: "COMPOSICIONES (HEURÍSTICA)"; }
-                                MutedText { text: "Tu equipo: " + root.comp-ally-text; }
-                                MutedText { text: "Rival: " + root.comp-enemy-text; }
-                            }
-                            if root.has-situational: VerticalLayout {
-                                spacing: 6px;
-                                SectionTitle { text: "BUILD SITUACIONAL"; }
-                                MutedText {
-                                    text: root.situational-text;
-                                    color: #d7e3f4;
-                                    font-size: 13px;
-                                }
-                                GhostButton {
-                                    label: "Aplicar variante situacional";
-                                    enabled: root.can-apply && !root.busy && !root.unsupported-mode;
-                                    clicked => { root.apply-situational-clicked(); }
-                                }
-                            }
+                // Contenido de la sección activa.
+                Rectangle {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+
+                    // ============================ PARTIDA ============================
+                    if root.current-tab == 0: VerticalLayout {
+                        padding: 20px;
+                        spacing: 14px;
+
+                        if root.unsupported-mode: AlertBanner {
+                            is-error: true;
+                            title: root.unsupported-message;
+                            body: "Solo Ranked Solo/Dúo y Flex. Aquí no se pide recomendación ni se aplica nada.";
+                        }
+                        if root.guardrail-alert != "": AlertBanner {
+                            title: root.guardrail-alert;
                         }
 
-                        VerticalLayout {
-                            spacing: 6px;
-                            SectionTitle { text: "TU PERFIL"; }
-                            MutedText {
-                                text: root.personal-text == "" ? "Configura tu clave de Riot para ver tu rango, tu maestría y tus estadísticas con este campeón." : root.personal-text;
-                                color: #d7e3f4;
-                                font-size: 14px;
-                            }
-                            if !root.has-api-key: GhostButton {
-                                label: "Configurar clave de Riot";
-                                clicked => { root.open-settings-clicked(); }
-                            }
-                        }
-
-                        if root.guardrail-alert != "": Rectangle {
-                            border-radius: 12px;
-                            border-width: 1px;
-                            border-color: #c8aa6e;
-                            background: #2e2410;
+                        // Cabecera: campeón y la única acción principal.
+                        Card {
+                            pad: 18px;
                             HorizontalLayout {
-                                padding: 12px;
-                                spacing: 10px;
-                                Text {
-                                    text: "⚠";
-                                    font-size: 16px;
-                                    vertical-alignment: center;
-                                }
-                                Text {
-                                    text: root.guardrail-alert;
-                                    color: #f0d9a0;
-                                    font-size: 13px;
-                                    font-weight: 700;
-                                    wrap: word-wrap;
-                                }
-                            }
-                        }
-
-                        VerticalLayout {
-                            spacing: 6px;
-                            SectionTitle { text: "SESIÓN DE HOY"; }
-                            MutedText {
-                                text: root.session-text;
-                                color: #d7e3f4;
-                                font-size: 14px;
-                            }
-                            for line in root.session-lines: MutedText {
-                                text: line;
-                                color: #d7e3f4;
-                                font-size: 12px;
-                            }
-                        }
-
-                        VerticalLayout {
-                            spacing: 6px;
-                            SectionTitle { text: "PROGRESO DE LP · ÚLTIMOS 30 DÍAS"; }
-                            HorizontalLayout {
-                                spacing: 8px;
-                                alignment: start;
-                                GhostButton {
-                                    width: 150px;
-                                    label: (root.session-mode-label == "Ranked Solo/Dúo" ? "● " : "") + "Solo/Dúo";
-                                    clicked => { root.session-mode-selected("Ranked Solo/Dúo"); }
-                                }
-                                GhostButton {
-                                    width: 120px;
-                                    label: (root.session-mode-label == "Ranked Flex" ? "● " : "") + "Flex";
-                                    clicked => { root.session-mode-selected("Ranked Flex"); }
-                                }
-                            }
-                            if root.lp-graph-commands != "": VerticalLayout {
-                                spacing: 2px;
-                                MutedText { text: root.lp-graph-max-label; font-size: 11px; }
+                                spacing: 18px;
                                 Rectangle {
-                                    height: 110px;
-                                    border-radius: 10px;
-                                    background: #0a1a2e;
-                                    border-width: 1px;
-                                    border-color: #c8aa6e33;
-                                    Path {
+                                    width: 76px;
+                                    height: 76px;
+                                    border-radius: 16px;
+                                    border-width: 2px;
+                                    border-color: Theme.gold;
+                                    background: #0a2a3a;
+                                    clip: true;
+                                    if root.has-champion-icon: Image {
+                                        source: root.champion-icon;
                                         width: parent.width;
                                         height: parent.height;
-                                        viewbox-x: 0;
-                                        viewbox-y: 0;
-                                        viewbox-width: 220;
-                                        viewbox-height: 40;
-                                        stroke: #0ac8b9;
-                                        stroke-width: 2px;
-                                        fill: transparent;
-                                        commands: root.lp-graph-commands;
+                                        image-fit: cover;
+                                    }
+                                    if !root.has-champion-icon: Text {
+                                        text: root.champion-initial;
+                                        color: Theme.gold;
+                                        font-size: 34px;
+                                        font-weight: 800;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
                                     }
                                 }
-                                MutedText { text: root.lp-graph-min-label; font-size: 11px; }
+                                VerticalLayout {
+                                    spacing: 5px;
+                                    alignment: center;
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    Title { text: root.champion-name; }
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        alignment: start;
+                                        if root.role-label != "": Text {
+                                            text: root.role-label;
+                                            color: Theme.text-2;
+                                            font-size: 14px;
+                                            vertical-alignment: center;
+                                        }
+                                        if root.source-badge != "": Badge { label: root.source-badge; }
+                                        if root.winrate-label != "": Text {
+                                            text: root.winrate-label;
+                                            color: Theme.teal;
+                                            font-size: 14px;
+                                            font-weight: 700;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+                                VerticalLayout {
+                                    width: 232px;
+                                    spacing: 8px;
+                                    alignment: center;
+                                    PrimaryButton {
+                                        label: root.busy ? "Aplicando…" : "Aplicar al cliente";
+                                        enabled: root.can-apply && !root.busy && !root.unsupported-mode;
+                                        clicked => { root.apply-clicked(); }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        CheckBox {
+                                            min-width: 0px;
+                                            horizontal-stretch: 1;
+                                            text: "Automático";
+                                            checked <=> root.auto-apply;
+                                            toggled => { root.auto-apply-changed(root.auto-apply); }
+                                        }
+                                        SecondaryButton {
+                                            width: 104px;
+                                            height: 34px;
+                                            label: "Ver en OP.GG";
+                                            enabled: root.has-opgg-url;
+                                            clicked => { root.open-opgg-clicked(); }
+                                        }
+                                    }
+                                }
                             }
-                            if root.lp-graph-note != "": MutedText { text: root.lp-graph-note; }
                         }
 
+                        if root.status-message != "": Caption { text: root.status-message; }
+
+                        // Selección manual: una barra fina, sin explicación.
+                        Card {
+                            pad: 12px;
+                            HorizontalLayout {
+                                spacing: 12px;
+                                CheckBox {
+                                    min-width: 0px;
+                                    text: "Manual";
+                                    checked <=> root.manual-mode;
+                                    toggled => { root.manual-mode-changed(root.manual-mode); }
+                                }
+                                ComboBox {
+                                    min-width: 0px;
+                                    horizontal-stretch: 1;
+                                    model: root.champion-names;
+                                    enabled: root.manual-mode;
+                                    current-value <=> root.selected-champion-name;
+                                    selected(value) => { root.champion-selected(value); }
+                                }
+                                ComboBox {
+                                    width: 150px;
+                                    model: root.role-names;
+                                    enabled: root.manual-mode;
+                                    current-value <=> root.selected-role-name;
+                                    selected(value) => { root.role-selected(value); }
+                                }
+                                SecondaryButton {
+                                    width: 128px;
+                                    label: "Actualizar";
+                                    clicked => { root.refresh-clicked(); }
+                                }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            vertical-stretch: 1;
+                            spacing: 14px;
+
+                            // Build: lo que se aplica, en iconos.
+                            ScrollView {
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                                horizontal-scrollbar-policy: always-off;
+                                VerticalLayout {
+                                    spacing: 14px;
+                                    alignment: start;
+                                    Card {
+                                        if root.rune-items.length == 0: EmptyState {
+                                            title: root.client-connected
+                                                ? "Esperando tu pick"
+                                                : "Cliente no detectado";
+                                            body: root.client-connected
+                                                ? "Elige campeón en selección o usa el modo Manual."
+                                                : "Abre League of Legends o usa el modo Manual.";
+                                        }
+                                        if root.rune-items.length > 0: RuneRows { primary: root.rune-primary-items; secondary: root.rune-secondary-items; }
+                                        if root.rune-items.length > 0: Divider { }
+                                        if root.rune-items.length > 0: HorizontalLayout {
+                                            spacing: 24px;
+                                            alignment: start;
+                                            ItemGroup { title: "HECHIZOS"; items: root.spell-items; }
+                                            VerticalLayout {
+                                                spacing: 8px;
+                                                Label { text: "HABILIDADES"; }
+                                                Text {
+                                                    text: root.skill-order-label == "" ? "—" : root.skill-order-label;
+                                                    color: Theme.text;
+                                                    font-size: 20px;
+                                                    font-weight: 800;
+                                                }
+                                                if root.skill-sequence-label != "": Collapsible {
+                                                    title: "NIVEL A NIVEL";
+                                                    expanded <=> root.show-skill-sequence;
+                                                    Caption { text: root.skill-sequence-label; }
+                                                }
+                                            }
+                                        }
+                                        if root.rune-items.length > 0: Divider { }
+                                        if root.rune-items.length > 0: ItemGroup { title: "INICIO"; items: root.starter-items; }
+                                        if root.rune-items.length > 0: PurchaseSequence { items: root.purchase-items; }
+                                        if root.rune-items.length > 0: ItemGroup { title: "SITUACIONALES · OPCIONES"; items: root.situational-items; }
+                                    }
+
+                                    if root.personal-text != "" || !root.has-api-key: Card {
+                                        SectionTitle { text: "Tú con este campeón"; }
+                                        Muted {
+                                            text: root.personal-text == ""
+                                                ? "Con tu clave de Riot verás tu rango, maestría y resultados aquí."
+                                                : root.personal-text;
+                                        }
+                                        if !root.has-api-key: SecondaryButton {
+                                            label: "Configurar clave de Riot";
+                                            clicked => { root.open-settings-clicked(); }
+                                        }
+                                    }
+
+                                    if root.source-note != "": Card {
+                                        Collapsible {
+                                            title: "FUENTE Y CONTRASTE";
+                                            expanded <=> root.show-source-detail;
+                                            Muted { text: root.source-note; }
+                                            if root.has-contrast: Body { text: root.contrast-text; }
+                                            if root.has-contrast: SecondaryButton {
+                                                label: root.contrast-button-label;
+                                                clicked => { root.toggle-contrast-clicked(); }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Raíl derecho: draft y matchups.
+                            ScrollView {
+                                width: 316px;
+                                horizontal-scrollbar-policy: always-off;
+                                VerticalLayout {
+                                    width: 298px;
+                                    spacing: 14px;
+                                    alignment: start;
+
+                                    if root.show-draft: Card {
+                                        SectionTitle {
+                                            text: "Draft" + (root.draft-phase-label != "" ? " · " + root.draft-phase-label : "");
+                                        }
+                                        if root.draft-note != "": Caption { text: root.draft-note; }
+                                        MatchupList { title: "BANEOS SUGERIDOS"; items: root.ban-suggestions; }
+                                        if root.enemy-picks.length > 0: VerticalLayout {
+                                            spacing: 6px;
+                                            Label { text: "ENEMIGOS VISIBLES"; }
+                                            for pick in root.enemy-picks: Body { text: "•  " + pick; }
+                                        }
+                                        Collapsible {
+                                            title: "TU POOL Y COMPOSICIONES";
+                                            expanded <=> root.show-draft-detail;
+                                            if root.pick-ranking.length == 0: Caption {
+                                                text: "Sin campeones de tu pool para este rol.";
+                                            }
+                                            for line in root.pick-ranking: Caption {
+                                                text: line;
+                                                color: Theme.text-2;
+                                            }
+                                            Divider { }
+                                            Caption { text: "Tu equipo: " + root.comp-ally-text; }
+                                            Caption { text: "Rival: " + root.comp-enemy-text; }
+                                        }
+                                        if root.has-situational: Divider { }
+                                        if root.has-situational: VerticalLayout {
+                                            spacing: 8px;
+                                            Label { text: "AJUSTE SITUACIONAL"; }
+                                            Muted { text: root.situational-text; }
+                                            SecondaryButton {
+                                                label: "Aplicar variante situacional";
+                                                enabled: root.can-apply && !root.busy && !root.unsupported-mode;
+                                                clicked => { root.apply-situational-clicked(); }
+                                            }
+                                        }
+                                    }
+
+                                    Card {
+                                        MatchupList { title: "DÉBIL CONTRA"; items: root.weak-counters; }
+                                        Divider { }
+                                        MatchupList { title: "FUERTE CONTRA"; items: root.strong-counters; }
+                                        Divider { }
+                                        Collapsible {
+                                            title: "SINERGIAS";
+                                            expanded <=> root.show-synergies;
+                                            MatchupList { title: ""; items: root.synergies; }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // ============================ PROGRESO ============================
+                    if root.current-tab == 1: ScrollView {
+                        horizontal-scrollbar-policy: always-off;
                         VerticalLayout {
-                            spacing: 6px;
-                            SectionTitle { text: "PANEL DE TU POOL · " + root.session-mode-label; }
-                            if root.pool-panel-note != "": MutedText { text: root.pool-panel-note; }
-                            for line in root.pool-panel-lines: MutedText {
-                                text: line;
-                                color: #d7e3f4;
-                                font-size: 12px;
+                            padding: 20px;
+                            spacing: 14px;
+                            alignment: start;
+
+                            HorizontalLayout {
+                                spacing: 14px;
+                                VerticalLayout {
+                                    spacing: 2px;
+                                    horizontal-stretch: 1;
+                                    Title { text: "Progreso"; }
+                                    Caption { text: "Tu sesión, tu LP y tu pool."; }
+                                }
+                                Rectangle {
+                                    width: 264px;
+                                    height: 42px;
+                                    y: 4px;
+                                    border-radius: 11px;
+                                    border-width: 1px;
+                                    border-color: Theme.border;
+                                    background: Theme.surface;
+                                    HorizontalLayout {
+                                        padding: 4px;
+                                        spacing: 4px;
+                                        SegmentedButton {
+                                            horizontal-stretch: 1;
+                                            label: "Solo/Dúo";
+                                            active: root.session-mode-label == "Ranked Solo/Dúo";
+                                            clicked => { root.session-mode-selected("Ranked Solo/Dúo"); }
+                                        }
+                                        SegmentedButton {
+                                            horizontal-stretch: 1;
+                                            label: "Flex";
+                                            active: root.session-mode-label == "Ranked Flex";
+                                            clicked => { root.session-mode-selected("Ranked Flex"); }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if root.guardrail-alert != "": AlertBanner { title: root.guardrail-alert; }
+
+                            HorizontalLayout {
+                                spacing: 14px;
+                                alignment: start;
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    spacing: 14px;
+                                    Card {
+                                        SectionTitle { text: "Sesión de hoy"; }
+                                        if root.session-text == "": EmptyState {
+                                            title: "Sin partidas hoy";
+                                            body: root.has-api-key
+                                                ? "Juega una ranked y aparecerá aquí."
+                                                : "Configura tu clave de Riot en Ajustes.";
+                                        }
+                                        if root.session-text != "": Body {
+                                            text: root.session-text;
+                                            font-size: 15px;
+                                            font-weight: 700;
+                                        }
+                                        for line in root.session-lines: Muted { text: line; }
+                                    }
+                                    if root.show-postgame: Card {
+                                        SectionTitle { text: "Última partida"; }
+                                        Body { text: root.postgame-text; }
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    spacing: 14px;
+                                    Card {
+                                        SectionTitle { text: "LP · 30 días"; }
+                                        if root.lp-graph-commands != "": VerticalLayout {
+                                            spacing: 4px;
+                                            Caption { text: root.lp-graph-max-label; }
+                                            Rectangle {
+                                                height: 130px;
+                                                border-radius: 10px;
+                                                background: #081728;
+                                                border-width: 1px;
+                                                border-color: Theme.border;
+                                                Path {
+                                                    width: parent.width;
+                                                    height: parent.height;
+                                                    viewbox-x: 0;
+                                                    viewbox-y: 0;
+                                                    viewbox-width: 220;
+                                                    viewbox-height: 40;
+                                                    stroke: Theme.teal;
+                                                    stroke-width: 2px;
+                                                    fill: transparent;
+                                                    commands: root.lp-graph-commands;
+                                                }
+                                            }
+                                            Caption { text: root.lp-graph-min-label; }
+                                        }
+                                        if root.lp-graph-commands == "": EmptyState {
+                                            title: "Aún sin gráfica";
+                                            body: "Se dibuja con tus instantáneas de liga de los próximos días.";
+                                        }
+                                        if root.lp-graph-note != "": Caption { text: root.lp-graph-note; }
+                                    }
+                                    Card {
+                                        SectionTitle { text: "Tu pool · " + root.session-mode-label; }
+                                        if root.pool-panel-note != "": Caption { text: root.pool-panel-note; }
+                                        if root.pool-panel-lines.length == 0: EmptyState {
+                                            title: "Sin datos de pool";
+                                            body: "Define tu pool en Ajustes y juega con ella.";
+                                        }
+                                        for line in root.pool-panel-lines: Muted { text: line; }
+                                    }
+                                }
                             }
                         }
+                    }
 
-                        if root.source-note != "": VerticalLayout {
-                            spacing: 6px;
-                            SectionTitle { text: "FUENTE DE LA RECOMENDACIÓN"; }
-                            MutedText { text: root.source-note; }
-                            if root.has-contrast: MutedText {
-                                text: root.contrast-text;
-                                color: #d7e3f4;
-                            }
-                            if root.has-contrast: GhostButton {
-                                label: root.contrast-button-label;
-                                clicked => { root.toggle-contrast-clicked(); }
-                            }
-                        }
-
-                        ItemRow { title: "RUNAS"; items: root.rune-items; }
-                        ItemRow { title: "HECHIZOS"; items: root.spell-items; }
-                        ItemRow { title: "OBJETOS INICIALES"; items: root.starter-items; }
-                        ItemRow { title: "OBJETOS NÚCLEO"; items: root.core-items; }
-                        ItemRow { title: "OBJETOS SITUACIONALES"; items: root.situational-items; }
-
+                    // ============================ AJUSTES ============================
+                    if root.current-tab == 2: ScrollView {
+                        horizontal-scrollbar-policy: always-off;
                         VerticalLayout {
-                            spacing: 6px;
-                            SectionTitle { text: "ORDEN DE HABILIDADES"; }
-                            MutedText {
-                                text: root.skill-order-label == "" ? "Sin datos todavía." : "Prioridad: " + root.skill-order-label;
-                                font-size: 16px;
-                                color: #d7e3f4;
-                            }
-                            if root.skill-sequence-label != "": MutedText {
-                                text: "Nivel a nivel: " + root.skill-sequence-label;
-                                font-size: 13px;
+                            padding: 20px;
+                            spacing: 14px;
+                            alignment: start;
+                            Title { text: "Ajustes"; }
+
+                            HorizontalLayout {
+                                spacing: 14px;
+                                alignment: start;
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    spacing: 14px;
+
+                                    Card {
+                                        SectionTitle { text: "Clave de Riot"; }
+                                        Caption {
+                                            text: root.has-api-key
+                                                ? "Guardada en el almacén de credenciales del sistema."
+                                                : "Sin clave: sin capa personal ni colector. El resto funciona igual.";
+                                        }
+                                        LineEdit {
+                                            min-width: 0px;
+                                            placeholder-text: "RGAPI-…";
+                                            input-type: password;
+                                            text <=> root.api-key-input;
+                                        }
+                                        Label { text: "PLATAFORMA"; }
+                                        ComboBox {
+                                            min-width: 0px;
+                                            model: root.platform-names;
+                                            current-value <=> root.selected-platform-name;
+                                            selected(value) => { root.platform-selected(value); }
+                                        }
+                                        Label { text: "RIOT ID (RESPALDO SIN CLIENTE)"; }
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            LineEdit {
+                                                min-width: 0px;
+                                                horizontal-stretch: 1;
+                                                placeholder-text: "Nombre";
+                                                text <=> root.riot-id-name;
+                                            }
+                                            LineEdit {
+                                                width: 84px;
+                                                placeholder-text: "TAG";
+                                                text <=> root.riot-id-tag;
+                                            }
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            SecondaryButton {
+                                                horizontal-stretch: 1;
+                                                label: "Guardar clave";
+                                                clicked => { root.save-api-key-clicked(); }
+                                            }
+                                            SecondaryButton {
+                                                horizontal-stretch: 1;
+                                                label: "Probar conexión";
+                                                clicked => { root.test-connection-clicked(); }
+                                            }
+                                        }
+                                        if root.has-api-key: SecondaryButton {
+                                            label: "Borrar clave guardada";
+                                            danger: true;
+                                            clicked => { root.delete-api-key-clicked(); }
+                                        }
+                                        if root.settings-status != "": Caption { text: root.settings-status; }
+                                    }
+
+                                    Card {
+                                        SectionTitle { text: "Preferencias"; }
+                                        CheckBox {
+                                            min-width: 0px;
+                                            text: "Aplicar automáticamente en selección";
+                                            checked <=> root.auto-apply;
+                                            toggled => { root.auto-apply-changed(root.auto-apply); }
+                                        }
+                                        Caption {
+                                            text: "Una vez por campeón, solo en Rankeds y nunca en baneos.";
+                                        }
+                                        Divider { }
+                                        Label { text: "GUARDARRAÍL · 0 = APAGADO"; }
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            VerticalLayout {
+                                                horizontal-stretch: 1;
+                                                spacing: 4px;
+                                                Caption { text: "Derrotas seguidas"; }
+                                                LineEdit {
+                                                    min-width: 0px;
+                                                    text <=> root.guardrail-loss-input;
+                                                    placeholder-text: "0";
+                                                }
+                                            }
+                                            VerticalLayout {
+                                                horizontal-stretch: 1;
+                                                spacing: 4px;
+                                                Caption { text: "Partidas hoy"; }
+                                                LineEdit {
+                                                    min-width: 0px;
+                                                    text <=> root.guardrail-games-input;
+                                                    placeholder-text: "0";
+                                                }
+                                            }
+                                        }
+                                        SecondaryButton {
+                                            label: "Guardar guardarraíl";
+                                            clicked => { root.save-guardrail-clicked(); }
+                                        }
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    spacing: 14px;
+
+                                    Card {
+                                        SectionTitle { text: "Colector local"; }
+                                        Caption {
+                                            text: "Muestrea partidas de tu bracket para tu pool. Solo arranca cuando lo pulsas; todo queda en tu equipo.";
+                                        }
+                                        Label { text: "TU POOL · CAMPEÓN ROL POR LÍNEA"; }
+                                        TextEdit {
+                                            min-width: 0px;
+                                            height: 110px;
+                                            text <=> root.pool-text;
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            SecondaryButton {
+                                                horizontal-stretch: 1;
+                                                label: "Guardar pool";
+                                                clicked => { root.save-pool-clicked(); }
+                                            }
+                                            SecondaryButton {
+                                                horizontal-stretch: 1;
+                                                label: "Proponer desde maestría";
+                                                clicked => { root.propose-pool-clicked(); }
+                                            }
+                                        }
+                                        Caption { text: root.collector-bracket-label; }
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            ComboBox {
+                                                min-width: 0px;
+                                                horizontal-stretch: 1;
+                                                model: root.tier-names;
+                                                current-value <=> root.selected-tier-name;
+                                                selected(value) => { root.tier-selected(value); }
+                                            }
+                                            ComboBox {
+                                                width: 72px;
+                                                model: root.division-names;
+                                                current-value <=> root.selected-division-name;
+                                                selected(value) => { root.division-selected(value); }
+                                            }
+                                        }
+                                        ComboBox {
+                                            min-width: 0px;
+                                            model: root.collector-mode-names;
+                                            current-value <=> root.selected-collector-mode-name;
+                                            selected(value) => { root.collector-mode-selected(value); }
+                                        }
+                                        if !root.collector-running: PrimaryButton {
+                                            height: 44px;
+                                            label: "Iniciar colector";
+                                            clicked => { root.collector-start-clicked(); }
+                                        }
+                                        if root.collector-running: SecondaryButton {
+                                            label: "Detener colector";
+                                            danger: true;
+                                            clicked => { root.collector-stop-clicked(); }
+                                        }
+                                        if root.collector-status != "": Caption { text: root.collector-status; }
+                                    }
+
+                                    Card {
+                                        SectionTitle { text: "Acerca de"; }
+                                        Caption {
+                                            text: "Código abierto (MIT). Sin overlay, sin lectura de memoria y sin telemetría.";
+                                        }
+                                        SecondaryButton {
+                                            label: "Atribuciones y licencias";
+                                            clicked => { root.about-clicked(); }
+                                        }
+                                    }
+                                }
                             }
                         }
-
-                        MatchupRow { title: "DÉBIL CONTRA"; items: root.weak-counters; }
-                        MatchupRow { title: "FUERTE CONTRA"; items: root.strong-counters; }
-                        MatchupRow { title: "MEJORES SINERGIAS"; items: root.synergies; }
                     }
                 }
             }
-
-            HorizontalLayout {
-                spacing: 12px;
-                GoldButton {
-                    horizontal-stretch: 1;
-                    label: root.busy ? "Aplicando…" : "Aplicar al cliente";
-                    enabled: root.can-apply && !root.busy && !root.unsupported-mode;
-                    clicked => { root.apply-clicked(); }
-                }
-                GhostButton {
-                    width: 170px;
-                    height: 48px;
-                    label: "Ver en OP.GG ↗";
-                    enabled: root.has-opgg-url;
-                    clicked => { root.open-opgg-clicked(); }
-                }
-            }
-
-            if root.status-message != "": MutedText {
-                text: root.status-message;
-                font-size: 13px;
-            }
-        }
-    }
         }
 
-        // Grip de redimensión (el borde de 6px de winit hace el trabajo).
         if !root.maximized: Rectangle {
             width: 18px;
             height: 18px;
@@ -1113,45 +1514,40 @@ export component AppWindow inherits Window {
                 commands: "M 16 6 L 6 16 M 16 11 L 11 16";
             }
         }
+    }
 
-    // Acerca de
     if root.show-about: Rectangle {
         background: #050b16cc;
         Card {
-            width: 560px;
-            height: 440px;
+            width: min(560px, parent.width - 48px);
+            height: min(460px, parent.height - 48px);
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
-            VerticalLayout {
-                padding: 24px;
-                spacing: 12px;
-                Text {
-                    text: "Acerca de Rift Companion";
-                    color: #f0e6d2;
-                    font-size: 22px;
-                    font-weight: 800;
-                }
-                MutedText {
-                    text: "Aplicación personal de código abierto (MIT) que prepara runas, hechizos y objetos durante la selección de campeón, con asistente de draft y build situacional. Sin overlay, sin lectura de memoria del juego y sin telemetría.";
-                }
-                MutedText {
-                    text: "Interfaz construida con Slint (https://slint.dev), bajo su licencia royalty-free para escritorio.";
-                }
-                MutedText {
-                    text: "Estadísticas y builds: OP.GG (https://op.gg), consultadas con caché local. Iconos y datos estáticos: Data Dragon de Riot Games.";
-                }
-                MutedText {
-                    text: "Con tu clave personal, la capa personal y el colector usan la API oficial de Riot. La clave se guarda en el almacén de credenciales del sistema y los agregados del colector en una base de datos local; nada de eso sale de tu equipo.";
-                }
-                MutedText {
-                    text: "Rift Companion no está afiliada ni respaldada por Riot Games ni por OP.GG. League of Legends es una marca de Riot Games, Inc.";
-                }
-                GhostButton {
-                    label: "Cerrar";
-                    clicked => { root.about-clicked(); }
-                }
+            Text {
+                text: "Acerca de Rift Companion";
+                color: Theme.gold-soft;
+                font-size: 22px;
+                font-weight: 800;
+            }
+            Muted {
+                text: "Aplicación personal de código abierto (MIT) que prepara runas, hechizos y objetos durante la selección de campeón, con asistente de draft y build situacional. Sin overlay, sin lectura de memoria del juego y sin telemetría.";
+            }
+            Muted {
+                text: "Interfaz construida con Slint (https://slint.dev), bajo su licencia royalty-free para escritorio.";
+            }
+            Muted {
+                text: "Estadísticas y builds: OP.GG (https://op.gg), consultadas con caché local. Iconos y datos estáticos: Data Dragon de Riot Games.";
+            }
+            Muted {
+                text: "Con tu clave personal, la capa personal y el colector usan la API oficial de Riot. La clave se guarda en el almacén de credenciales del sistema y los agregados del colector en una base de datos local; nada de eso sale de tu equipo.";
+            }
+            Muted {
+                text: "Rift Companion no está afiliada ni respaldada por Riot Games ni por OP.GG. League of Legends es una marca de Riot Games, Inc.";
+            }
+            SecondaryButton {
+                label: "Cerrar";
+                clicked => { root.about-clicked(); }
             }
         }
     }
 }
-    }

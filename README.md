@@ -10,6 +10,13 @@ telemetría. Es una app personal de código abierto (MIT).
 
 ## Qué hace (v0.6)
 
+La interfaz se organiza en tres secciones: **Partida** (selección en vivo:
+build de un vistazo, orden de compra numerado y un botón, Aplicar),
+**Progreso** (sesión, LP y pool) y **Ajustes** (clave de Riot, colector y
+preferencias). El detalle —counters, sinergias, motivos, contraste de
+fuentes— vive plegado a un clic. Diseño y decisiones en
+[docs/ux-redesign.md](docs/ux-redesign.md).
+
 - **Solo Rankeds**: detecta la cola en el cliente (gameflow/lobby). Solo
   funcionan Ranked Solo/Dúo (420) y Ranked Flex (440), cada una con sus
   datos y su caché. En cualquier otro modo —ARAM, normal, URF…— la app

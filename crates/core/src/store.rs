@@ -13,7 +13,7 @@
 
 use crate::error::{CoreError, CoreResult};
 use crate::model::{
-    now_unix, CounterEntry, RankedMode, Recommendation, RecommendationSource, Role,
+    is_boots, now_unix, CounterEntry, RankedMode, Recommendation, RecommendationSource, Role,
 };
 use crate::riot::{MatchDetail, MatchTimeline};
 use crate::session::{LeagueSnapshot, PersonalMatch};
@@ -79,6 +79,9 @@ pub struct ChampionAggregate {
     pub final_items: Vec<CountedOption<i64>>,
     /// Primer objeto comprado (de timelines), para los iniciales.
     pub first_purchases: Vec<CountedOption<i64>>,
+    /// Secuencias de compra completas (de timelines), para ordenar
+    /// núcleo y botas según cuándo se compran de verdad.
+    pub purchase_orders: Vec<CountedOption<Vec<i64>>>,
     pub skill_sequences: Vec<CountedOption<Vec<String>>>,
     /// Matchups contra el rival de línea: (campeón rival, partidas, victorias).
     pub matchups: Vec<CountedOption<i64>>,
@@ -124,31 +127,65 @@ impl ChampionAggregate {
             return None;
         }
 
-        // Núcleo: objetos finales frecuentes (≥25% de las partidas, máx. 5),
-        // ordenados por frecuencia. Situacionales: los siguientes.
+        // Núcleo: objetos finales frecuentes (≥25% de las partidas, máx. 5).
+        // Las botas salen del núcleo y van a su campo; el orden de compra
+        // sale de las posiciones medias en las secuencias de timeline
+        // (con la frecuencia como desempate), no de la frecuencia sola:
+        // ordenar por frecuencia dejaba las botas donde cayeran.
         let threshold = (self.games as f64 * 0.25).ceil() as u64;
         let mut by_frequency = self.final_items.clone();
         by_frequency.sort_by_key(|item| std::cmp::Reverse(item.games));
-        let core: Vec<i64> = by_frequency
+        let boots = by_frequency
             .iter()
-            .filter(|item| item.games >= threshold.max(1))
+            .find(|item| is_boots(item.value) && item.games >= threshold.max(1))
+            .map(|item| item.value);
+        let mut core: Vec<i64> = by_frequency
+            .iter()
+            .filter(|item| item.games >= threshold.max(1) && !is_boots(item.value))
             .take(5)
             .map(|item| item.value)
             .collect();
-        let core = if core.is_empty() {
-            by_frequency.iter().take(3).map(|item| item.value).collect()
-        } else {
-            core
-        };
-        let situational: Vec<i64> = by_frequency
-            .iter()
-            .map(|item| item.value)
-            .filter(|id| !core.contains(id))
-            .take(4)
-            .collect();
+        if core.is_empty() {
+            core = by_frequency
+                .iter()
+                .filter(|item| !is_boots(item.value))
+                .take(3)
+                .map(|item| item.value)
+                .collect();
+        }
         if core.is_empty() {
             return None;
         }
+        // Posición media de cada objeto en las compras observadas.
+        let mean_position = |id: i64| -> Option<f64> {
+            let mut total = 0f64;
+            let mut weight = 0f64;
+            for order in &self.purchase_orders {
+                if let Some(pos) = order.value.iter().position(|item| *item == id) {
+                    total += pos as f64 * order.games as f64;
+                    weight += order.games as f64;
+                }
+            }
+            (weight > 0.0).then_some(total / weight)
+        };
+        let mut sequence: Vec<i64> = core.clone();
+        if let Some(boots) = boots {
+            sequence.push(boots);
+        }
+        sequence.sort_by(|a, b| {
+            let key = |id: &i64| mean_position(*id).unwrap_or(f64::MAX);
+            key(a)
+                .partial_cmp(&key(b))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        // Sin timelines la secuencia queda núcleo por frecuencia con las
+        // botas al final: normalize las recoloca tras el primer objeto.
+        let situational: Vec<i64> = by_frequency
+            .iter()
+            .map(|item| item.value)
+            .filter(|id| !core.contains(id) && Some(*id) != boots)
+            .take(4)
+            .collect();
 
         let starter: Vec<i64> = Self::best(&self.first_purchases)
             .map(|first| vec![first.value])
@@ -187,7 +224,7 @@ impl ChampionAggregate {
             .map(|m| to_entry(m))
             .collect();
 
-        Some(Recommendation {
+        let mut rec = Recommendation {
             champion_id,
             champion_name: champion_name.to_string(),
             role,
@@ -201,6 +238,8 @@ impl ChampionAggregate {
             spell_ids: spells.value.to_vec(),
             starter_item_ids: starter,
             core_item_ids: core,
+            boots_item_id: boots,
+            purchase_order_ids: sequence,
             situational_item_ids: situational,
             skill_order,
             skill_sequence,
@@ -211,7 +250,9 @@ impl ChampionAggregate {
             opgg_url: None,
             source_note: None,
             fetched_at_unix: now_unix(),
-        })
+        };
+        rec.normalize_purchase_order();
+        Some(rec)
     }
 }
 
@@ -719,6 +760,7 @@ impl Store {
         let mut spells: HashMap<[i64; 2], (u64, u64)> = HashMap::new();
         let mut items: HashMap<i64, (u64, u64)> = HashMap::new();
         let mut firsts: HashMap<i64, (u64, u64)> = HashMap::new();
+        let mut purchases_map: HashMap<Vec<i64>, (u64, u64)> = HashMap::new();
         let mut sequences: HashMap<Vec<String>, (u64, u64)> = HashMap::new();
         let mut matchups: HashMap<i64, (u64, u64)> = HashMap::new();
 
@@ -791,6 +833,17 @@ impl Store {
                         if let Some(first) = order.iter().find(|id| !EXCLUDED_ITEMS.contains(id)) {
                             bump(&mut firsts, *first);
                         }
+                        let cleaned: Vec<i64> = order
+                            .into_iter()
+                            .filter(|id| !EXCLUDED_ITEMS.contains(id))
+                            .collect();
+                        if !cleaned.is_empty() {
+                            let entry = purchases_map.entry(cleaned).or_default();
+                            entry.0 += 1;
+                            if win {
+                                entry.1 += 1;
+                            }
+                        }
                     }
                 }
             }
@@ -805,6 +858,7 @@ impl Store {
         aggregate.spell_pairs = collect(spells);
         aggregate.final_items = collect(items);
         aggregate.first_purchases = collect(firsts);
+        aggregate.purchase_orders = collect(purchases_map);
         aggregate.skill_sequences = collect(sequences);
         aggregate.matchups = collect(matchups);
         aggregate
