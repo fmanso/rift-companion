@@ -154,6 +154,19 @@ fuentes— vive plegado a un clic. Diseño y decisiones en
   seguidas o Y partidas ranked hoy, configurable y apagado por defecto
   (0 = apagado). Sale una vez por umbral y día, sin sonidos ni bloqueos:
   no impide jugar ni aplicar builds.
+- **Distribución, actualización y bandeja (v0.11)**: las versiones se
+  publican como releases de GitHub con `rift-companion-windows.zip`
+  (ejecutable con icono, README y LICENSE; sin instalador). Al arrancar,
+  como mucho una vez al día, la app consulta sin clave la última release
+  y, si es más nueva, muestra un aviso discreto con enlace a la release;
+  nunca descarga ni instala nada, y se puede desactivar en Ajustes →
+  Preferencias. Hay icono en la bandeja del sistema (clic para abrir;
+  menú con Abrir y Salir). Con «Minimizar a la bandeja» activado
+  (desactivado por defecto), minimizar o cerrar oculta la ventana y la
+  app sigue viva —útil con el colector automático—; salir de verdad es
+  Bandeja → Salir. Atajo global **Ctrl+Alt+R** para mostrar/ocultar la
+  ventana, solo en Windows y desactivable en Preferencias; si otra app
+  ya usa la combinación, queda anotado en el registro y todo sigue igual.
 
 ## Compilar en Windows
 
@@ -167,8 +180,21 @@ cargo build --release -p rift-companion
 .\target\release\rift-companion.exe
 ```
 
-También puedes descargar el `.exe` que genera la CI de GitHub Actions
-(artefacto `rift-companion-windows`).
+La forma normal de usarla es descargar `rift-companion-windows.zip` de
+la [última release](https://github.com/fmanso/rift-companion/releases/latest),
+descomprimirlo y ejecutar `rift-companion.exe`. La CI de cada commit
+sigue generando el artefacto `rift-companion-windows` para pruebas.
+
+### Publicar una release
+
+1. Sube la versión en `crates/app/Cargo.toml` y `crates/core/Cargo.toml`
+   (la misma en ambos) y commitea el cambio.
+2. Empuja una etiqueta que coincida: `git tag v0.11.0 && git push origin v0.11.0`.
+3. El workflow `.github/workflows/release.yml` comprueba que la etiqueta
+   coincide con la versión del paquete, pasa los tests, compila en
+   Windows, empaqueta el zip y crea la release con notas generadas desde
+   los commits desde la etiqueta anterior. Si la etiqueta no coincide,
+   el workflow falla sin publicar nada.
 
 El icono (cristal dorado sobre azul marino) va embebido en el `.exe` y es
 el que muestra la ventana en la barra de tareas. Se regenera con
@@ -251,7 +277,9 @@ de Data Dragon.
   cliente de League en `127.0.0.1`, el MCP de OP.GG para pedir la
   recomendación y la tier list, Data Dragon para iconos y datos
   estáticos, Leaguepedia (`lol.fandom.com`) para datos pro con caché de
-  días y, solo si configuras tu clave, la API oficial de Riot
+  días, la API pública de GitHub (`api.github.com`, solo para saber si
+  hay una release nueva, como mucho una vez al día y desactivable) y,
+  solo si configuras tu clave, la API oficial de Riot
   (`*.api.riotgames.com`).
 - La contraseña del `lockfile` se usa en memoria contra loopback y nunca se
   guarda ni se envía fuera.
@@ -272,7 +300,7 @@ Workspace de Cargo con dos crates:
   Dragon, cliente MCP de OP.GG con mapeador tolerante, cliente de la API
   oficial de Riot con limitador de ritmo, colector local con almacén
   SQLite, sesión/LP/panel personal, meta de OP.GG, cliente Cargo de
-  Leaguepedia, caché, presets y ajustes. La recomendación es un tipo normalizado
+  Leaguepedia, comprobación de actualizaciones, caché, presets y ajustes. La recomendación es un tipo normalizado
   detrás del trait `RecommendationProvider`; el proveedor compuesto aplica
   la regla de fuente (local ≥ 500 manda, si no OP.GG) y devuelve la otra
   como contraste etiquetado.

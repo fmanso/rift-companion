@@ -58,6 +58,23 @@ pub struct AppSettings {
     /// almacén de credenciales, nunca aquí). Vacío = modo anónimo.
     #[serde(default)]
     pub fandom_username: String,
+    /// Comprobar al arrancar si hay una release nueva en GitHub
+    /// (v0.11). Activado por defecto; solo avisa, no descarga nada.
+    #[serde(default = "default_true")]
+    pub check_updates: bool,
+    /// Última comprobación de actualización (unix), para no repetirla
+    /// más de una vez al día. 0 = nunca.
+    #[serde(default)]
+    pub last_update_check_unix: i64,
+    /// Minimizar/cerrar oculta la ventana en la bandeja del sistema en
+    /// vez de minimizarla o salir (v0.11). Desactivado por defecto;
+    /// salir de verdad sigue en el menú de la bandeja.
+    #[serde(default)]
+    pub minimize_to_tray: bool,
+    /// Atajo global Ctrl+Alt+R para mostrar/ocultar la ventana (v0.11,
+    /// solo Windows). Activado por defecto.
+    #[serde(default = "default_true")]
+    pub global_hotkey: bool,
 }
 
 fn default_platform() -> String {
@@ -71,6 +88,9 @@ fn default_division() -> String {
 }
 fn default_queue() -> i64 {
     420
+}
+fn default_true() -> bool {
+    true
 }
 
 impl Default for AppSettings {
@@ -88,6 +108,10 @@ impl Default for AppSettings {
             guardrail_loss_streak: 0,
             guardrail_games_today: 0,
             fandom_username: String::new(),
+            check_updates: true,
+            last_update_check_unix: 0,
+            minimize_to_tray: false,
+            global_hotkey: true,
         }
     }
 }
@@ -249,5 +273,9 @@ mod tests {
         assert!(settings.pool.is_empty());
         assert!(!settings.auto_collect);
         assert!(!settings.auto_apply);
+        assert!(settings.check_updates);
+        assert_eq!(settings.last_update_check_unix, 0);
+        assert!(!settings.minimize_to_tray);
+        assert!(settings.global_hotkey);
     }
 }

@@ -37,6 +37,7 @@ use rift_core::session::{
 };
 use rift_core::settings::{parse_pool_text, pool_to_text, AppSettings};
 use rift_core::store::{CollectorRunPoolSample, CollectorRunRecord, Store};
+use rift_core::update::{fetch_latest_release, should_check_for_update, update_notice};
 use rift_core::variants::{
     apply_key, auto_apply_variant, build_variants, ApplyKey, VariantId, VariantSet,
 };
@@ -170,6 +171,12 @@ struct AppState {
     pro_status: String,
     pro_rec: Option<Recommendation>,
     pro_fetch_key: Option<(i64, Role)>,
+    /// Enlace a la release nueva si hay aviso de actualización (v0.11).
+    update_url: Option<String>,
+    /// Ventana oculta en la bandeja (no minimizada): el atajo global
+    /// y la bandeja la restauran; is_visible también es false al
+    /// minimizar, por eso se lleva aparte.
+    window_hidden_to_tray: bool,
     has_fandom_password: bool,
 }
 
@@ -1970,9 +1977,13 @@ fn fetch_recommendation(ctx: &AppCtx, weak: slint::Weak<AppWindow>, force: bool)
     });
 }
 
-/// Abre una URL conocida (OP.GG o Leaguepedia) en el navegador.
+/// Abre una URL conocida (OP.GG, Leaguepedia o la release en GitHub)
+/// en el navegador. Nunca una URL arbitraria de una respuesta de red.
 fn open_opgg_url(url: &str) {
-    if !url.starts_with("https://op.gg/") && !url.starts_with("https://lol.fandom.com/") {
+    if !url.starts_with("https://op.gg/")
+        && !url.starts_with("https://lol.fandom.com/")
+        && !url.starts_with("https://github.com/fmanso/rift-companion/releases/")
+    {
         return;
     }
     #[cfg(target_os = "windows")]
@@ -2789,6 +2800,84 @@ fn fetch_postgame(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
     });
 }
 
+/// Muestra la ventana (desde bandeja o atajo) y la desminimiza.
+fn show_window(ctx: &AppCtx, ui: &AppWindow) {
+    ctx.state.lock().unwrap().window_hidden_to_tray = false;
+    ui.window().set_minimized(false);
+    if let Err(e) = ui.show() {
+        ctx.log.log(&format!("no se pudo mostrar la ventana: {e}"));
+    }
+}
+
+/// Oculta la ventana en la bandeja: la app sigue viva (colector
+/// automático incluido) y el event loop se mantiene por el icono.
+fn hide_window_to_tray(ctx: &AppCtx, ui: &AppWindow) {
+    ctx.state.lock().unwrap().window_hidden_to_tray = true;
+    if let Err(e) = ui.hide() {
+        ctx.log.log(&format!("no se pudo ocultar la ventana: {e}"));
+        ctx.state.lock().unwrap().window_hidden_to_tray = false;
+    }
+}
+
+/// Salir de verdad: termina el event loop aunque la bandeja siga
+/// visible. Es la única salida cuando «minimizar a la bandeja» está
+/// activo y se cierra la ventana.
+fn quit_app(ctx: &AppCtx) {
+    ctx.log.log("salida pedida desde la bandeja");
+    if let Err(e) = slint::quit_event_loop() {
+        ctx.log
+            .log(&format!("no se pudo salir del event loop: {e}"));
+    }
+}
+
+/// Comprobación de actualización al arrancar (v0.11): como mucho una
+/// vez al día, sin clave y sin descargar nada. Si la red falla,
+/// silencio en la UI y nota en el registro.
+fn maybe_check_for_update(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
+    let now = rift_core::model::now_unix() as i64;
+    {
+        let mut guard = ctx.state.lock().unwrap();
+        if !should_check_for_update(
+            guard.settings.check_updates,
+            guard.settings.last_update_check_unix,
+            now,
+        ) {
+            return;
+        }
+        // La marca se pone antes de consultar: un fallo de red no
+        // debe convertir cada arranque en otra petición.
+        guard.settings.last_update_check_unix = now;
+    }
+    ctx.save_settings();
+    let ctx = ctx.clone();
+    let weak = weak.clone();
+    ctx.handle.clone().spawn(async move {
+        match fetch_latest_release().await {
+            Ok(release) => {
+                if let Some(notice) = update_notice(env!("CARGO_PKG_VERSION"), &release) {
+                    ctx.log.log(&format!(
+                        "actualización disponible: {} ({})",
+                        release.tag, release.html_url
+                    ));
+                    ctx.state.lock().unwrap().update_url = Some(release.html_url);
+                    let _ = weak.upgrade_in_event_loop(move |ui| {
+                        ui.set_update_text(SharedString::from(notice.as_str()));
+                    });
+                } else {
+                    ctx.log.log(&format!(
+                        "sin actualización: última release {}",
+                        release.tag
+                    ));
+                }
+            }
+            Err(e) => {
+                ctx.log
+                    .log(&format!("comprobación de actualización fallida: {e}"));
+            }
+        }
+    });
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ui = AppWindow::new()?;
     let paths = Arc::new(app_paths());
@@ -2797,7 +2886,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(&paths.data_dir)?;
 
     let log = Arc::new(DiagLog::new(paths.config_dir.join("rift-companion.log")));
-    log.log("arranque de Rift Companion 0.9");
+    log.log(&format!(
+        "arranque de Rift Companion {}",
+        env!("CARGO_PKG_VERSION")
+    ));
 
     // Posición de ventana recordada entre sesiones.
     let window_path = paths.config_dir.join("window.json");
@@ -2920,6 +3012,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ui.set_has_fandom_password(has_fandom_password);
     ui.set_auto_apply(settings.auto_apply);
     ui.set_auto_collect(settings.auto_collect);
+    ui.set_check_updates(settings.check_updates);
+    ui.set_minimize_to_tray(settings.minimize_to_tray);
+    ui.set_global_hotkey(settings.global_hotkey);
     ui.set_guardrail_loss_input(SharedString::from(
         settings.guardrail_loss_streak.to_string().as_str(),
     ));
@@ -2955,6 +3050,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     reload_local_session_data(&ctx);
     update_guardrail(&ctx);
     paint_session(&ctx, &ui.as_weak());
+    maybe_check_for_update(&ctx, &ui.as_weak());
 
     // Inicialización: Data Dragon, proveedor y lista de campeones.
     {
@@ -3977,7 +4073,225 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    ui.run()?;
+    // --- Distribución y escritorio (v0.11) ---
+    {
+        let ctx = ctx.clone();
+        let weak = ui.as_weak();
+        ui.on_open_update_clicked(move || {
+            let url = ctx.state.lock().unwrap().update_url.clone();
+            if let Some(url) = url {
+                open_opgg_url(&url);
+            }
+            if let Some(ui) = weak.upgrade() {
+                ui.set_update_text(SharedString::from(""));
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_dismiss_update_clicked(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_update_text(SharedString::from(""));
+            }
+        });
+    }
+    {
+        let ctx = ctx.clone();
+        let weak = ui.as_weak();
+        ui.on_check_updates_changed(move |enabled| {
+            ctx.state.lock().unwrap().settings.check_updates = enabled;
+            ctx.save_settings();
+            ctx.log.log(&format!(
+                "buscar actualizaciones {}",
+                if enabled { "activado" } else { "desactivado" }
+            ));
+            if enabled {
+                maybe_check_for_update(&ctx, &weak);
+            }
+        });
+    }
+    {
+        let ctx = ctx.clone();
+        ui.on_minimize_to_tray_changed(move |enabled| {
+            ctx.state.lock().unwrap().settings.minimize_to_tray = enabled;
+            ctx.save_settings();
+            ctx.log.log(&format!(
+                "minimizar a la bandeja {}",
+                if enabled { "activado" } else { "desactivado" }
+            ));
+        });
+    }
+    {
+        let ctx = ctx.clone();
+        let weak = ui.as_weak();
+        ui.on_minimize_clicked(move || {
+            if let Some(ui) = weak.upgrade() {
+                if ctx.state.lock().unwrap().settings.minimize_to_tray {
+                    hide_window_to_tray(&ctx, &ui);
+                } else {
+                    ui.window().set_minimized(true);
+                }
+            }
+        });
+    }
+    {
+        let ctx = ctx.clone();
+        let weak = ui.as_weak();
+        ui.on_close_clicked(move || {
+            if ctx.state.lock().unwrap().settings.minimize_to_tray {
+                if let Some(ui) = weak.upgrade() {
+                    hide_window_to_tray(&ctx, &ui);
+                }
+            } else {
+                quit_app(&ctx);
+            }
+        });
+    }
+    {
+        // Cierre desde el sistema (Alt+F4, barra de tareas): mismo
+        // criterio que el botón. Sin el ajuste, salir de verdad aunque
+        // el icono de bandeja mantendría vivo el event loop.
+        let ctx = ctx.clone();
+        ui.window().on_close_requested(move || {
+            if ctx.state.lock().unwrap().settings.minimize_to_tray {
+                ctx.state.lock().unwrap().window_hidden_to_tray = true;
+                slint::CloseRequestResponse::HideWindow
+            } else {
+                quit_app(&ctx);
+                slint::CloseRequestResponse::HideWindow
+            }
+        });
+    }
+
+    // Bandeja del sistema nativa de Slint: mismo event loop, sin
+    // coordinar un bucle Win32 aparte. Si el escritorio no ofrece
+    // bandeja, la app sigue igual y queda nota en el registro.
+    let tray = match AppTray::new() {
+        Ok(tray) => {
+            {
+                let ctx = ctx.clone();
+                let weak = ui.as_weak();
+                tray.on_open_requested(move || {
+                    if let Some(ui) = weak.upgrade() {
+                        show_window(&ctx, &ui);
+                    }
+                });
+            }
+            {
+                let ctx = ctx.clone();
+                tray.on_quit_requested(move || quit_app(&ctx));
+            }
+            if let Err(e) = tray.show() {
+                log.log(&format!("bandeja del sistema no disponible: {e}"));
+            }
+            Some(tray)
+        }
+        Err(e) => {
+            log.log(&format!("bandeja del sistema no creada: {e}"));
+            None
+        }
+    };
+
+    // Atajo global Ctrl+Alt+R (solo Windows): el manager se crea en el
+    // hilo principal, que es el del event loop Win32 de Slint, y los
+    // eventos se drenan con un temporizador sin bloquear la UI.
+    #[cfg(windows)]
+    let hotkey_manager = {
+        use global_hotkey::hotkey::{Code, HotKey, Modifiers};
+        use global_hotkey::GlobalHotKeyManager;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let hotkey = HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyR);
+        let manager: Rc<RefCell<Option<GlobalHotKeyManager>>> =
+            Rc::new(RefCell::new(match GlobalHotKeyManager::new() {
+                Ok(manager) => Some(manager),
+                Err(e) => {
+                    log.log(&format!("atajo global no disponible: {e}"));
+                    None
+                }
+            }));
+        let set_registered = {
+            let manager = manager.clone();
+            let log = log.clone();
+            move |enabled: bool| {
+                let guard = manager.borrow();
+                let Some(manager) = guard.as_ref() else {
+                    return;
+                };
+                let result = if enabled {
+                    manager.register(hotkey)
+                } else {
+                    manager.unregister(hotkey)
+                };
+                match result {
+                    Ok(()) => log.log(&format!(
+                        "atajo global Ctrl+Alt+R {}",
+                        if enabled { "registrado" } else { "liberado" }
+                    )),
+                    Err(e) => log.log(&format!(
+                        "atajo global Ctrl+Alt+R no {}: {e} (¿lo usa otra app?)",
+                        if enabled { "registrado" } else { "liberado" }
+                    )),
+                }
+            }
+        };
+        if settings.global_hotkey {
+            set_registered(true);
+        }
+        {
+            let ctx = ctx.clone();
+            let set_registered = set_registered.clone();
+            ui.on_global_hotkey_changed(move |enabled| {
+                ctx.state.lock().unwrap().settings.global_hotkey = enabled;
+                ctx.save_settings();
+                set_registered(enabled);
+            });
+        }
+        let hotkey_timer = slint::Timer::default();
+        {
+            let ctx = ctx.clone();
+            let weak = ui.as_weak();
+            hotkey_timer.start(
+                slint::TimerMode::Repeated,
+                Duration::from_millis(150),
+                move || {
+                    use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
+                    while let Ok(event) = GlobalHotKeyEvent::receiver().try_recv() {
+                        if event.state != HotKeyState::Pressed {
+                            continue;
+                        }
+                        if let Some(ui) = weak.upgrade() {
+                            let hidden = ctx.state.lock().unwrap().window_hidden_to_tray;
+                            if hidden || ui.window().is_minimized() {
+                                show_window(&ctx, &ui);
+                            } else {
+                                hide_window_to_tray(&ctx, &ui);
+                            }
+                        }
+                    }
+                },
+            );
+        }
+        // El temporizador y el manager viven hasta que termina main.
+        (manager, hotkey_timer)
+    };
+    #[cfg(not(windows))]
+    {
+        let ctx = ctx.clone();
+        ui.on_global_hotkey_changed(move |enabled| {
+            ctx.state.lock().unwrap().settings.global_hotkey = enabled;
+            ctx.save_settings();
+            ctx.log
+                .log("atajo global guardado; solo funciona en Windows");
+        });
+    }
+
+    ui.show()?;
+    slint::run_event_loop()?;
+    drop(tray);
+    #[cfg(windows)]
+    drop(hotkey_manager);
     log.log("cierre de Rift Companion");
     Ok(())
 }

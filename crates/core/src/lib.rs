@@ -26,6 +26,7 @@ pub mod secrets;
 pub mod session;
 pub mod settings;
 pub mod store;
+pub mod update;
 pub mod variants;
 
 pub use error::{CoreError, CoreResult};

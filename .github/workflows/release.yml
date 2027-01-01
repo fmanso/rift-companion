@@ -1,0 +1,93 @@
+name: Release
+
+# Publicar una versión: subir la versión en los Cargo.toml, commitear y
+# empujar una etiqueta vX.Y.Z que coincida con ella. Este workflow
+# compila en Windows, empaqueta el .exe y crea la release en GitHub.
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    name: Build y release en Windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Comprobar que la etiqueta coincide con la versión del paquete
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $match = Select-String -Path crates/app/Cargo.toml -Pattern '^version = "([^"]+)"' |
+            Select-Object -First 1
+          $version = $match.Matches[0].Groups[1].Value
+          if ($tag -ne "v$version") {
+            throw "La etiqueta $tag no coincide con la versión del paquete ($version). Sube la versión en los Cargo.toml o corrige la etiqueta."
+          }
+          "VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Tests
+        run: cargo test --workspace
+
+      - name: Build release
+        run: cargo build --release -p rift-companion
+
+      - name: Empaquetar el ejecutable
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist/rift-companion | Out-Null
+          Copy-Item target/release/rift-companion.exe dist/rift-companion/
+          Copy-Item README.md dist/rift-companion/
+          Copy-Item LICENSE dist/rift-companion/
+          Compress-Archive -Path dist/rift-companion/* `
+            -DestinationPath rift-companion-windows.zip -Force
+
+      - name: Notas de la release
+        shell: pwsh
+        run: |
+          $previous = git describe --tags --abbrev=0 "${{ github.ref_name }}^" 2>$null
+          if ($previous) {
+            $range = "$previous..${{ github.ref_name }}"
+          } else {
+            $range = "${{ github.ref_name }}"
+          }
+          $commits = git log $range --pretty=format:"- %s" --no-merges --max-count=50
+          $notes = @"
+          ## Rift Companion ${{ github.ref_name }}
+
+          Descarga **rift-companion-windows.zip**, descomprímelo y ejecuta
+          ``rift-companion.exe``. No necesita instalador ni permisos de
+          administrador; tus ajustes, clave y datos locales se conservan
+          entre versiones.
+
+          Solo Rankeds de League of Legends: sin overlay, sin lectura de
+          memoria y sin telemetría. Código abierto (MIT).
+
+          ### Cambios
+
+          $commits
+          "@
+          Set-Content -Path release-notes.md -Value $notes -Encoding utf8
+
+      - name: Crear la release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${{ github.ref_name }}" `
+            rift-companion-windows.zip `
+            --title "Rift Companion ${{ github.ref_name }}" `
+            --notes-file release-notes.md `
+            --verify-tag

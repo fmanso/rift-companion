@@ -799,6 +799,11 @@ export component AppWindow inherits Window {
     in-out property <string> guardrail-games-input: "0";
 
     in-out property <bool> auto-apply: false;
+    // Distribución y escritorio (v0.11).
+    in property <string> update-text: "";
+    in-out property <bool> check-updates: true;
+    in-out property <bool> minimize-to-tray: false;
+    in-out property <bool> global-hotkey: true;
     in property <bool> show-draft: false;
     in property <string> draft-phase-label: "";
     in property <string> draft-note: "";
@@ -854,6 +859,13 @@ export component AppWindow inherits Window {
     callback test-fandom-clicked();
     callback delete-fandom-clicked();
     callback open-leaguepedia-help-clicked();
+    callback minimize-clicked();
+    callback close-clicked();
+    callback open-update-clicked();
+    callback dismiss-update-clicked();
+    callback check-updates-changed(bool);
+    callback minimize-to-tray-changed(bool);
+    callback global-hotkey-changed(bool);
 
     // «Configurar clave» y los avisos del colector piden abrir ajustes:
     // en el rediseño eso es ir a la pestaña Ajustes.
@@ -922,7 +934,7 @@ export component AppWindow inherits Window {
                 WindowButton {
                     kind: 0;
                     y: 5px;
-                    clicked => { root.minimized = true; }
+                    clicked => { root.minimize-clicked(); }
                 }
                 WindowButton {
                     kind: 1;
@@ -933,7 +945,44 @@ export component AppWindow inherits Window {
                 WindowButton {
                     kind: 2;
                     y: 5px;
-                    clicked => { root.close(); }
+                    clicked => { root.close-clicked(); }
+                }
+            }
+
+            // Aviso discreto de actualización: enlace a la release,
+            // sin descarga automática y descartable.
+            if root.update-text != "": Rectangle {
+                background: #0a2a3a;
+                border-width: 1px;
+                border-color: Theme.teal;
+                HorizontalLayout {
+                    padding-left: 16px;
+                    padding-right: 10px;
+                    padding-top: 6px;
+                    padding-bottom: 6px;
+                    spacing: 10px;
+                    Text {
+                        text: root.update-text;
+                        color: Theme.text;
+                        font-size: 13px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                    }
+                    SecondaryButton {
+                        width: 110px;
+                        height: 32px;
+                        label: "Ver release";
+                        clicked => { root.open-update-clicked(); }
+                    }
+                    SecondaryButton {
+                        width: 96px;
+                        height: 32px;
+                        label: "Ahora no";
+                        clicked => { root.dismiss-update-clicked(); }
+                    }
                 }
             }
 
@@ -1530,6 +1579,34 @@ export component AppWindow inherits Window {
                                             text: "Una vez por campeón, solo en Rankeds y nunca en baneos.";
                                         }
                                         Divider { }
+                                        CheckBox {
+                                            min-width: 0px;
+                                            text: "Buscar actualizaciones al arrancar";
+                                            checked <=> root.check-updates;
+                                            toggled => { root.check-updates-changed(root.check-updates); }
+                                        }
+                                        Caption {
+                                            text: "Como mucho una vez al día. Solo avisa y enlaza a la release; no descarga nada.";
+                                        }
+                                        CheckBox {
+                                            min-width: 0px;
+                                            text: "Minimizar a la bandeja del sistema";
+                                            checked <=> root.minimize-to-tray;
+                                            toggled => { root.minimize-to-tray-changed(root.minimize-to-tray); }
+                                        }
+                                        Caption {
+                                            text: "Minimizar o cerrar oculta la ventana y la app sigue viva (útil con el colector automático). Salir de verdad: menú de la bandeja → Salir.";
+                                        }
+                                        CheckBox {
+                                            min-width: 0px;
+                                            text: "Atajo global Ctrl+Alt+R (mostrar/ocultar)";
+                                            checked <=> root.global-hotkey;
+                                            toggled => { root.global-hotkey-changed(root.global-hotkey); }
+                                        }
+                                        Caption {
+                                            text: "Solo en Windows. Si otra app ya usa la combinación, se anota en el registro y la app sigue igual.";
+                                        }
+                                        Divider { }
                                         Label { text: "GUARDARRAÍL · 0 = APAGADO"; }
                                         HorizontalLayout {
                                             spacing: 8px;
@@ -1780,6 +1857,32 @@ export component AppWindow inherits Window {
                 label: "Cerrar";
                 clicked => { root.about-clicked(); }
             }
+        }
+    }
+}
+
+// Bandeja del sistema (v0.11): icono nativo de Slint, integrado en su
+// mismo event loop. Clic izquierdo restaura la ventana; el menú
+// (clic derecho en Windows) ofrece Abrir y Salir.
+export component AppTray inherits SystemTrayIcon {
+    icon: @image-url("../../../assets/icon.png");
+    tooltip: "Rift Companion";
+    title: "Rift Companion";
+
+    callback open-requested();
+    callback quit-requested();
+
+    clicked => { root.open-requested(); }
+
+    Menu {
+        MenuItem {
+            title: "Abrir Rift Companion";
+            activated => { root.open-requested(); }
+        }
+        MenuSeparator { }
+        MenuItem {
+            title: "Salir";
+            activated => { root.quit-requested(); }
         }
     }
 }
