@@ -8,7 +8,7 @@ habilidades, y la aplica al cliente con un clic.
 Sin overlay dentro de la partida, sin lectura de memoria del juego y sin
 telemetría. Es una app personal de código abierto (MIT).
 
-## Qué hace (v0.5)
+## Qué hace (v0.6)
 
 - **Solo Rankeds**: detecta la cola en el cliente (gameflow/lobby). Solo
   funcionan Ranked Solo/Dúo (420) y Ranked Flex (440), cada una con sus
@@ -72,7 +72,8 @@ telemetría. Es una app personal de código abierto (MIT).
 - **Tu capa personal (v0.3, opcional)**: con tu clave de la API oficial de
   Riot, la tarjeta «Tu perfil» muestra tu rango en el modo actual, tu
   maestría con el campeón elegido y tus estadísticas recientes con él
-  (partidas, winrate, KDA, CS/min de tus últimas 30 partidas de la cola).
+  (partidas, winrate, KDA, CS/min de tus últimas 50 partidas de la cola,
+  cacheadas en local para no repedirlas).
   Al terminar una partida, resumen postpartida con tu build final frente a
   la recomendada. Sin clave, la app funciona igual que antes y no hace
   ninguna llamada a Riot.
@@ -82,6 +83,25 @@ telemetría. Es una app personal de código abierto (MIT).
   ≥ 500 partidas campeón/rol/parche/modo, la recomendación local manda y
   OP.GG queda como contraste etiquetado; con menos, manda OP.GG y la local
   se muestra como contraste con su n. Nunca se promedian fuentes.
+- **Sesión, LP y panel de pool (v0.6, con clave)**: instantáneas de tu
+  liga por modo guardadas en el SQLite local al arrancar, al terminar
+  cada partida ranked y como máximo cada 15 minutos con la app abierta
+  (las idénticas seguidas no se duplican). La tarjeta «Sesión de hoy»
+  muestra tu W-L del día natural, tu racha, el LP neto por modo —contra
+  la última instantánea de ayer si existe; si no, «desde que abriste la
+  app», y sin referencia no se inventa ningún número— y tus últimas
+  partidas de hoy. La gráfica de LP dibuja los últimos 30 días por modo
+  (Solo/Dúo o Flex) con los cambios de rango etiquetados. El «Panel de
+  tu pool» resume tu rendimiento con cada campeón de la pool en el modo
+  elegido (partidas, winrate, KDA, CS/min, daño/min y mejor/peor matchup
+  personal con n≥3, etiquetado como muestra pequeña), ordenado por
+  partidas y winrate. Tus partidas se cachean en local (resumen sin
+  PUUIDs) y solo se descargan las nuevas. Sin clave no hay llamadas a
+  Riot y las tarjetas muestran lo guardado en local, si lo hay.
+- **Guardarraíl opcional (v0.6)**: aviso en la app tras X derrotas
+  seguidas o Y partidas ranked hoy, configurable y apagado por defecto
+  (0 = apagado). Sale una vez por umbral y día, sin sonidos ni bloqueos:
+  no impide jugar ni aplicar builds.
 
 ## Compilar en Windows
 
@@ -152,7 +172,10 @@ como en la v0.2.
 
 Todo lo del colector queda en tu equipo: la base de datos guarda
 observaciones de partida (campeón, rol, victoria, runas, hechizos,
-objetos, rival de línea), sin nombres ni PUUIDs de otros jugadores.
+objetos, rival de línea), sin nombres ni PUUIDs de otros jugadores. En la
+misma base local viven tus instantáneas de liga y los resúmenes de tus
+propias partidas (campeón, resultado, KDA, rival de línea), también sin
+PUUIDs.
 
 ### Presets locales
 
@@ -184,7 +207,7 @@ Workspace de Cargo con dos crates:
 - `crates/core` (`rift-core`): lógica testeable sin interfaz — LCU, Data
   Dragon, cliente MCP de OP.GG con mapeador tolerante, cliente de la API
   oficial de Riot con limitador de ritmo, colector local con almacén
-  SQLite, caché, presets y ajustes. La recomendación es un tipo normalizado
+  SQLite, sesión/LP/panel personal, caché, presets y ajustes. La recomendación es un tipo normalizado
   detrás del trait `RecommendationProvider`; el proveedor compuesto aplica
   la regla de fuente (local ≥ 500 manda, si no OP.GG) y devuelve la otra
   como contraste etiquetado.

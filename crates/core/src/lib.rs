@@ -20,6 +20,7 @@ pub mod provider;
 pub mod ratelimit;
 pub mod riot;
 pub mod secrets;
+pub mod session;
 pub mod settings;
 pub mod store;
 

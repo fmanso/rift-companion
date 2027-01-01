@@ -311,12 +311,28 @@ pub struct MatchDetail {
     pub game_version: String,
     pub patch: Option<String>,
     pub game_duration_secs: i64,
+    /// `gameCreation` de match-v5 (ms Unix). 0 si no vino.
+    pub game_creation_ms: i64,
+    /// `gameEndTimestamp` de match-v5 (ms Unix). 0 si no vino.
+    pub game_end_timestamp_ms: i64,
     pub participants: Vec<MatchParticipant>,
 }
 
 impl MatchDetail {
     pub fn participant(&self, puuid: &str) -> Option<&MatchParticipant> {
         self.participants.iter().find(|p| p.puuid == puuid)
+    }
+
+    /// Fin de la partida en segundos Unix: el timestamp de fin si vino,
+    /// si no creación + duración. 0 si no hay ninguna referencia.
+    pub fn game_end_unix(&self) -> i64 {
+        if self.game_end_timestamp_ms > 0 {
+            self.game_end_timestamp_ms / 1000
+        } else if self.game_creation_ms > 0 {
+            self.game_creation_ms / 1000 + self.game_duration_secs.max(0)
+        } else {
+            0
+        }
     }
 
     /// Rival de la misma línea (otro equipo, mismo rol), si existe.
@@ -918,6 +934,14 @@ pub fn parse_match_detail(value: &Value) -> Option<MatchDetail> {
             .get("gameDuration")
             .and_then(Value::as_i64)
             .unwrap_or(0),
+        game_creation_ms: info
+            .get("gameCreation")
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
+        game_end_timestamp_ms: info
+            .get("gameEndTimestamp")
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
         participants,
     })
 }
@@ -1064,6 +1088,8 @@ pub(crate) mod tests {
                 "queueId": 420,
                 "gameVersion": "16.24.613.1234",
                 "gameDuration": 1800,
+                "gameCreation": 1767225600000i64,
+                "gameEndTimestamp": 1767227400000i64,
                 "participants": [
                     {
                         "puuid": "p1", "championId": 19, "championName": "Warwick",

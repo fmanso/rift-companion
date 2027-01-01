@@ -16,15 +16,18 @@ use rift_core::model::{
 use rift_core::preset::load_presets;
 use rift_core::provider::{CompositeProvider, RecommendationProvider};
 use rift_core::riot::{
-    is_apex_tier, personal_champion_stats, riot_client_if_configured, tier_label_es,
-    ChampionMastery, LeagueEntry, MatchDetail, Platform, RiotAccount, RiotClient, DIVISIONS,
-    PLATFORMS, TIERS,
+    is_apex_tier, riot_client_if_configured, tier_label_es, ChampionMastery, LeagueEntry, Platform,
+    RiotAccount, RiotClient, DIVISIONS, PLATFORMS, TIERS,
 };
 use rift_core::secrets::{delete_riot_api_key, load_riot_api_key, store_riot_api_key};
+use rift_core::session::{
+    day_stats, evaluate_guardrails, lp_series, net_lp_today, pool_panel, LeagueSnapshot,
+    NetLpReference, PersonalMatch,
+};
 use rift_core::settings::{parse_pool_text, pool_to_text, AppSettings};
 use rift_core::store::Store;
 use slint::{Image, ModelRc, SharedString, VecModel};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -70,8 +73,18 @@ struct AppState {
     profile: Option<Profile>,
     profile_loading: bool,
     profile_error: Option<String>,
-    matches_by_mode: HashMap<RankedMode, Vec<MatchDetail>>,
-    matches_loading: HashSet<RankedMode>,
+    /// Instantáneas de liga guardadas en local (sesión y gráfica).
+    snapshots: Vec<LeagueSnapshot>,
+    /// Resúmenes de tus partidas ranked, cacheados en SQLite.
+    personal_matches: Vec<PersonalMatch>,
+    personal_loading: bool,
+    /// Modo de la gráfica de LP y del panel de pool.
+    session_mode: RankedMode,
+    /// Último intento de instantánea (cadencia periódica de 15 min).
+    last_snapshot_attempt_unix: i64,
+    snapshot_refreshing: bool,
+    /// Aviso del guardarraíl visible en esta sesión de la app.
+    guardrail_alert: String,
     store: Option<Arc<Store>>,
     collector_stop: Arc<AtomicBool>,
     collector_progress: Arc<Mutex<CollectorProgress>>,
@@ -652,28 +665,46 @@ fn personal_text(state: &AppState) -> String {
             )),
             None => lines.push(format!("Sin maestría registrada con {}", champion.name)),
         }
-        if let Some(matches) = state.matches_by_mode.get(&mode) {
-            let stats = personal_champion_stats(matches, &profile.account.puuid, champion.id, mode);
-            if stats.games > 0 {
-                lines.push(format!(
-                    "Tú con {} en {} (últimas {} partidas de la cola): {} victorias ({:.0}%) · KDA {:.2} · {:.1} CS/min",
-                    champion.name,
-                    mode.label_es(),
-                    matches.len(),
-                    stats.wins,
-                    stats.win_rate().unwrap_or(0.0) * 100.0,
-                    stats.kda().unwrap_or(0.0),
-                    stats.cs_per_min().unwrap_or(0.0)
-                ));
+        let mine: Vec<&PersonalMatch> = state
+            .personal_matches
+            .iter()
+            .filter(|m| m.mode == mode)
+            .collect();
+        let with_champion: Vec<&&PersonalMatch> = mine
+            .iter()
+            .filter(|m| m.champion_id == champion.id)
+            .collect();
+        if !with_champion.is_empty() {
+            let wins = with_champion.iter().filter(|m| m.win).count();
+            let kills: i64 = with_champion.iter().map(|m| m.kills).sum();
+            let deaths: i64 = with_champion.iter().map(|m| m.deaths).sum();
+            let assists: i64 = with_champion.iter().map(|m| m.assists).sum();
+            let cs: i64 = with_champion.iter().map(|m| m.cs).sum();
+            let duration: i64 = with_champion.iter().map(|m| m.duration_secs).sum();
+            let kda = (kills + assists) as f64 / deaths.max(1) as f64;
+            let cs_min = if duration > 0 {
+                cs as f64 / (duration as f64 / 60.0)
             } else {
-                lines.push(format!(
-                    "Sin partidas recientes con {} en {}",
-                    champion.name,
-                    mode.label_es()
-                ));
-            }
-        } else if state.matches_loading.contains(&mode) {
+                0.0
+            };
+            lines.push(format!(
+                "Tú con {} en {} (últimas {} partidas de la cola): {} victorias ({:.0}%) · KDA {:.2} · {:.1} CS/min",
+                champion.name,
+                mode.label_es(),
+                mine.len(),
+                wins,
+                wins as f64 / with_champion.len() as f64 * 100.0,
+                kda,
+                cs_min
+            ));
+        } else if state.personal_loading {
             lines.push("Cargando tus últimas partidas…".to_string());
+        } else if !mine.is_empty() {
+            lines.push(format!(
+                "Sin partidas recientes con {} en {}",
+                champion.name,
+                mode.label_es()
+            ));
         }
     }
     lines.join("\n")
@@ -745,22 +776,30 @@ fn ensure_profile(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
     let weak = weak.clone();
     ctx.handle.clone().spawn(async move {
         let result = load_profile(&ctx).await;
-        {
+        let entries = {
             let mut guard = ctx.state.lock().unwrap();
             guard.profile_loading = false;
             match result {
                 Ok(profile) => {
+                    let entries = profile.entries.clone();
                     guard.profile = Some(profile);
                     guard.profile_error = None;
+                    Some(entries)
                 }
                 Err(error) => {
                     guard.profile_error = Some(error);
+                    None
                 }
             }
+        };
+        if let Some(entries) = entries {
+            // Instantánea de arranque: la referencia del LP de hoy.
+            record_snapshots(&ctx, &entries);
         }
         paint_personal(&ctx, &weak);
         paint_bracket(&ctx, &weak);
-        ensure_recent_matches(&ctx, &weak);
+        paint_session(&ctx, &weak);
+        ensure_personal_data(&ctx, &weak);
     });
 }
 
@@ -845,60 +884,450 @@ async fn load_profile(ctx: &AppCtx) -> Result<Profile, String> {
     })
 }
 
-/// Descarga tus últimas partidas del modo actual si aún no están.
-fn ensure_recent_matches(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
-    let (riot, puuid, mode) = {
+/// Inicio y fin del día natural local en segundos Unix.
+fn local_day_range() -> (i64, i64) {
+    let today = chrono::Local::now().date_naive();
+    let midnight = |date: chrono::NaiveDate| {
+        date.and_hms_opt(0, 0, 0)
+            .and_then(|naive| naive.and_local_timezone(chrono::Local).earliest())
+            .map(|dt| dt.timestamp())
+            .unwrap_or(0)
+    };
+    let start = midnight(today);
+    // Mañana a medianoche local: correcto también en cambios de hora.
+    let end = today.succ_opt().map(midnight).unwrap_or(start + 86_400);
+    (start, end)
+}
+
+fn format_local_time(unix: i64) -> String {
+    chrono::DateTime::from_timestamp(unix, 0)
+        .map(|dt| dt.with_timezone(&chrono::Local).format("%H:%M").to_string())
+        .unwrap_or_default()
+}
+
+fn format_local_date(unix: i64) -> String {
+    chrono::DateTime::from_timestamp(unix, 0)
+        .map(|dt| dt.with_timezone(&chrono::Local).format("%d/%m").to_string())
+        .unwrap_or_default()
+}
+
+/// Recarga instantáneas y partidas personales desde el SQLite local al
+/// estado en memoria. Sin red: se usa al arrancar y tras guardar datos.
+fn reload_local_session_data(ctx: &AppCtx) {
+    let store = ctx.state.lock().unwrap().store.clone();
+    let Some(store) = store else { return };
+    let since = rift_core::model::now_unix() as i64 - 40 * 86_400;
+    let snapshots = store.snapshots(None, since);
+    let personal = store.personal_matches(300);
+    let mut guard = ctx.state.lock().unwrap();
+    guard.snapshots = snapshots;
+    guard.personal_matches = personal;
+}
+
+/// Guarda instantáneas de las entradas de liga actuales (deduplicadas
+/// en el almacén) y actualiza la cadencia periódica.
+fn record_snapshots(ctx: &AppCtx, entries: &[LeagueEntry]) {
+    let store = ctx.state.lock().unwrap().store.clone();
+    let now = rift_core::model::now_unix() as i64;
+    if let Some(store) = store {
+        for entry in entries {
+            if let Some(snapshot) = LeagueSnapshot::from_entry(entry, now) {
+                if store.record_snapshot(&snapshot) {
+                    ctx.log.log(&format!(
+                        "instantánea de liga guardada: {} {}",
+                        snapshot.mode.label_es(),
+                        snapshot.label_es()
+                    ));
+                }
+            }
+        }
+    }
+    ctx.state.lock().unwrap().last_snapshot_attempt_unix = now;
+    reload_local_session_data(ctx);
+}
+
+/// Evalúa el guardarraíl con los datos de hoy. El aviso se marca en el
+/// almacén para que salga una vez por umbral y día, aunque reinicies.
+fn update_guardrail(ctx: &AppCtx) {
+    let (day_start, day_end) = local_day_range();
+    let (alerts, store) = {
+        let guard = ctx.state.lock().unwrap();
+        let stats = day_stats(&guard.personal_matches, day_start, day_end);
+        (
+            evaluate_guardrails(
+                &stats,
+                guard.settings.guardrail_loss_streak,
+                guard.settings.guardrail_games_today,
+            ),
+            guard.store.clone(),
+        )
+    };
+    let mut messages = Vec::new();
+    for alert in alerts {
+        let already = store
+            .as_ref()
+            .map(|store| store.guardrail_alert_shown(day_start, alert.kind(), alert.threshold()))
+            .unwrap_or(false);
+        if !already {
+            if let Some(store) = &store {
+                store.mark_guardrail_alert(day_start, alert.kind(), alert.threshold());
+            }
+            ctx.log
+                .log(&format!("guardarraíl alcanzado: {}", alert.message_es()));
+            messages.push(alert.message_es());
+        }
+    }
+    if !messages.is_empty() {
+        ctx.state.lock().unwrap().guardrail_alert = messages.join("\n");
+    }
+}
+
+/// Pinta sesión de hoy, gráfica de LP y panel de pool desde el estado.
+fn paint_session(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
+    let (day_start, day_end) = local_day_range();
+    let (
+        session_text,
+        session_lines,
+        mode_label,
+        graph_commands,
+        graph_note,
+        graph_max,
+        graph_min,
+        pool_note,
+        pool_lines,
+        guardrail_alert,
+    ) = {
+        let guard = ctx.state.lock().unwrap();
+        let stats = day_stats(&guard.personal_matches, day_start, day_end);
+        let streak_text = match stats.streak {
+            0 => "sin racha".to_string(),
+            n if n > 0 => format!("racha de {n} victoria(s)"),
+            n => format!("racha de {} derrota(s)", -n),
+        };
+        let mut lines = vec![format!(
+            "Hoy: {}V-{}D en {} partida(s) ranked · {streak_text}",
+            stats.wins,
+            stats.losses,
+            stats.games()
+        )];
+        for mode in [RankedMode::SoloDuo, RankedMode::Flex] {
+            let net = net_lp_today(&guard.snapshots, mode, day_start);
+            let latest_label = guard
+                .snapshots
+                .iter()
+                .rfind(|s| s.mode == mode)
+                .map(|s| s.label_es());
+            let text = match (net.delta, net.reference) {
+                (Some(delta), NetLpReference::BeforeToday) => {
+                    format!("{}: {delta:+} LP hoy", mode.label_es())
+                }
+                (Some(delta), NetLpReference::FirstToday) => {
+                    format!("{}: {delta:+} LP desde que abriste la app", mode.label_es())
+                }
+                _ => format!("{}: LP neto de hoy sin referencia todavía", mode.label_es()),
+            };
+            lines.push(match latest_label {
+                Some(label) => format!("{text} · ahora {label}"),
+                None => text,
+            });
+        }
+        if !guard.has_api_key {
+            lines.push(
+                "Sin clave de Riot no se actualiza: esto es lo guardado en local. Configúrala para seguir tu sesión y tu LP."
+                    .to_string(),
+            );
+        } else if guard.personal_loading {
+            lines.push("Actualizando tus partidas recientes…".to_string());
+        }
+        let session_text = lines.join("\n");
+        let session_lines: Vec<SharedString> = stats
+            .games_today
+            .iter()
+            .take(8)
+            .map(|game| {
+                let result = if game.win { "Victoria" } else { "Derrota" };
+                let enemy = game
+                    .enemy_champion_name
+                    .as_deref()
+                    .map(|name| format!(" vs {name}"))
+                    .unwrap_or_default();
+                SharedString::from(
+                    format!(
+                        "{} · {} con {} {}{} ({}) · {}/{}/{} · {} min",
+                        format_local_time(game.ended_at_unix),
+                        result,
+                        game.champion_name,
+                        game.role.label_es(),
+                        enemy,
+                        game.mode.label_es(),
+                        game.kills,
+                        game.deaths,
+                        game.assists,
+                        (game.duration_secs / 60).max(0),
+                    )
+                    .as_str(),
+                )
+            })
+            .collect();
+
+        // Gráfica de LP del modo elegido, últimos 30 días.
+        let mode = guard.session_mode;
+        let since = rift_core::model::now_unix() as i64 - 30 * 86_400;
+        let series = lp_series(&guard.snapshots, mode, since);
+        let (graph_commands, graph_note, graph_max, graph_min) = if series.len() < 2 {
+            (
+                String::new(),
+                format!(
+                    "Aún no hay instantáneas suficientes de {} para dibujar la gráfica: se guarda una al arrancar, al terminar cada partida ranked y cada 15 minutos con la app abierta.",
+                    mode.label_es()
+                ),
+                String::new(),
+                String::new(),
+            )
+        } else {
+            let min_value = series.iter().map(|p| p.1).min().unwrap_or(0);
+            let max_value = series.iter().map(|p| p.1).max().unwrap_or(0);
+            let span = (max_value - min_value).max(40) as f64;
+            let first_at = series.first().map(|p| p.0).unwrap_or(since);
+            let last_at = series.last().map(|p| p.0).unwrap_or(since);
+            let time_span = (last_at - first_at).max(3600) as f64;
+            let commands = series
+                .iter()
+                .enumerate()
+                .map(|(index, (at, value, _))| {
+                    let x = 4.0 + (*at - first_at) as f64 / time_span * 212.0;
+                    let y = 36.0 - (*value - min_value) as f64 / span * 32.0;
+                    format!("{} {x:.1} {y:.1}", if index == 0 { "M" } else { "L" })
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            // Etiquetas del eje: extremos y cambios de tier/división.
+            let mut tier_changes: Vec<String> = Vec::new();
+            let mut previous_label = String::new();
+            for (at, _, label) in &series {
+                let rank_part = label.split('·').next().unwrap_or(label).trim();
+                if rank_part != previous_label {
+                    tier_changes.push(format!("{} {rank_part}", format_local_date(*at)));
+                    previous_label = rank_part.to_string();
+                }
+            }
+            let max_label = series
+                .iter()
+                .max_by_key(|p| p.1)
+                .map(|p| format!("Máx: {} ({})", p.2, format_local_date(p.0)))
+                .unwrap_or_default();
+            let min_label = series
+                .iter()
+                .min_by_key(|p| p.1)
+                .map(|p| format!("Mín: {} ({})", p.2, format_local_date(p.0)))
+                .unwrap_or_default();
+            (
+                commands,
+                format!("Cambios de rango: {}", tier_changes.join(" → ")),
+                max_label,
+                min_label,
+            )
+        };
+
+        // Panel de tu pool en el modo elegido.
+        let pool: Vec<(i64, String, Role)> = guard
+            .settings
+            .pool
+            .iter()
+            .map(|entry| (entry.champion_id, entry.champion_name.clone(), entry.role))
+            .collect();
+        let (pool_note, pool_lines) = if pool.is_empty() {
+            (
+                "Define tu pool en «Colector local» para ver aquí tu rendimiento con cada campeón."
+                    .to_string(),
+                Vec::new(),
+            )
+        } else if !guard.has_api_key && guard.personal_matches.is_empty() {
+            (
+                "Configura tu clave de Riot para cargar tus partidas y ver tu panel.".to_string(),
+                Vec::new(),
+            )
+        } else {
+            let panel = pool_panel(&guard.personal_matches, &pool, mode);
+            let lines = panel
+                .iter()
+                .map(|entry| {
+                    if entry.games == 0 {
+                        return SharedString::from(
+                            format!(
+                                "{} {}: sin partidas recientes en {}",
+                                entry.champion_name,
+                                entry.role.label_es(),
+                                mode.label_es()
+                            )
+                            .as_str(),
+                        );
+                    }
+                    let matchup = |label: &str, m: &Option<(String, u64, u64)>| {
+                        m.as_ref().map(|(name, games, wins)| {
+                            format!(
+                                " · {label} vs {name}: {wins}/{games} (muestra pequeña)"
+                            )
+                        })
+                        .unwrap_or_default()
+                    };
+                    SharedString::from(
+                        format!(
+                            "{} {}: {} partidas · {:.0}% victorias · KDA {:.2} · {:.1} CS/min · {:.0} daño/min{}{}",
+                            entry.champion_name,
+                            entry.role.label_es(),
+                            entry.games,
+                            entry.win_rate().unwrap_or(0.0) * 100.0,
+                            entry.kda().unwrap_or(0.0),
+                            entry.cs_per_min().unwrap_or(0.0),
+                            entry.damage_per_min().unwrap_or(0.0),
+                            matchup("mejor", &entry.best_matchup),
+                            matchup("peor", &entry.worst_matchup),
+                        )
+                        .as_str(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            (
+                format!(
+                    "Tus últimas partidas de {} guardadas en local; ordenado por partidas y winrate.",
+                    mode.label_es()
+                ),
+                lines,
+            )
+        };
+
+        (
+            session_text,
+            session_lines,
+            mode.label_es().to_string(),
+            graph_commands,
+            graph_note,
+            graph_max,
+            graph_min,
+            pool_note,
+            pool_lines,
+            guard.guardrail_alert.clone(),
+        )
+    };
+    let _ = weak.upgrade_in_event_loop(move |ui| {
+        ui.set_session_text(SharedString::from(session_text.as_str()));
+        ui.set_session_lines(ModelRc::new(VecModel::from(session_lines)));
+        ui.set_session_mode_label(SharedString::from(mode_label.as_str()));
+        ui.set_lp_graph_commands(SharedString::from(graph_commands.as_str()));
+        ui.set_lp_graph_note(SharedString::from(graph_note.as_str()));
+        ui.set_lp_graph_max_label(SharedString::from(graph_max.as_str()));
+        ui.set_lp_graph_min_label(SharedString::from(graph_min.as_str()));
+        ui.set_pool_panel_note(SharedString::from(pool_note.as_str()));
+        ui.set_pool_panel_lines(ModelRc::new(VecModel::from(pool_lines)));
+        ui.set_guardrail_alert(SharedString::from(guardrail_alert.as_str()));
+    });
+}
+
+/// Descarga tus últimas 50 partidas de cada modo ranked que no estén ya
+/// en la caché local. Sin clave o sin perfil no se llama a nada.
+fn ensure_personal_data(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
+    let (riot, puuid, store) = {
         let mut guard = ctx.state.lock().unwrap();
-        let mode = guard.current_mode;
-        if guard.riot.is_none()
-            || guard.profile.is_none()
-            || guard.matches_by_mode.contains_key(&mode)
-            || guard.matches_loading.contains(&mode)
-        {
+        if guard.riot.is_none() || guard.profile.is_none() || guard.personal_loading {
             return;
         }
-        guard.matches_loading.insert(mode);
+        guard.personal_loading = true;
         (
             guard.riot.clone().unwrap(),
             guard.profile.as_ref().unwrap().account.puuid.clone(),
-            mode,
+            guard.store.clone(),
         )
     };
+    paint_session(ctx, weak);
     paint_personal(ctx, weak);
     let ctx = ctx.clone();
     let weak = weak.clone();
     ctx.handle.clone().spawn(async move {
-        let result: Result<Vec<MatchDetail>, String> = async {
-            let ids = riot
-                .match_ids(&puuid, mode, 0, 30)
-                .await
-                .map_err(|e| e.to_string())?;
-            let mut matches = Vec::new();
+        for mode in [RankedMode::SoloDuo, RankedMode::Flex] {
+            let ids = match riot.match_ids(&puuid, mode, 0, 50).await {
+                Ok(ids) => ids,
+                Err(e) => {
+                    ctx.log
+                        .log(&format!("historial {} no cargado: {e}", mode.label_es()));
+                    continue;
+                }
+            };
+            let mut downloaded = 0usize;
             for id in &ids {
+                let cached = store
+                    .as_ref()
+                    .map(|store| store.has_personal_match(id))
+                    .unwrap_or(false);
+                if cached {
+                    continue;
+                }
                 match riot.match_detail(id).await {
-                    Ok(detail) => matches.push(detail),
+                    Ok(detail) => {
+                        if let (Some(store), Some(personal)) =
+                            (&store, PersonalMatch::from_detail(&detail, &puuid))
+                        {
+                            store.record_personal_match(&personal);
+                            downloaded += 1;
+                        }
+                    }
                     Err(e) => {
                         ctx.log
-                            .log(&format!("partida reciente {id} no cargada: {e}"));
+                            .log(&format!("partida personal {id} no cargada: {e}"));
                     }
                 }
             }
-            Ok(matches)
+            if downloaded > 0 {
+                ctx.log.log(&format!(
+                    "partidas personales nuevas guardadas ({}): {downloaded}",
+                    mode.label_es()
+                ));
+            }
+            reload_local_session_data(&ctx);
+            update_guardrail(&ctx);
+            paint_session(&ctx, &weak);
+            paint_personal(&ctx, &weak);
         }
-        .await;
-        {
-            let mut guard = ctx.state.lock().unwrap();
-            guard.matches_loading.remove(&mode);
-            match result {
-                Ok(matches) => {
-                    guard.matches_by_mode.insert(mode, matches);
+        ctx.state.lock().unwrap().personal_loading = false;
+        paint_session(&ctx, &weak);
+        paint_personal(&ctx, &weak);
+    });
+}
+
+/// Refresca tus entradas de liga, guarda instantánea y repinta.
+/// Se usa al terminar una partida y cada 15 minutos con la app abierta.
+fn refresh_league_snapshot(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
+    let (riot, puuid) = {
+        let mut guard = ctx.state.lock().unwrap();
+        if guard.riot.is_none() || guard.profile.is_none() || guard.snapshot_refreshing {
+            return;
+        }
+        guard.snapshot_refreshing = true;
+        guard.last_snapshot_attempt_unix = rift_core::model::now_unix() as i64;
+        (
+            guard.riot.clone().unwrap(),
+            guard.profile.as_ref().unwrap().account.puuid.clone(),
+        )
+    };
+    let ctx = ctx.clone();
+    let weak = weak.clone();
+    ctx.handle.clone().spawn(async move {
+        match riot.league_entries_by_puuid(&puuid).await {
+            Ok(entries) => {
+                if let Some(profile) = ctx.state.lock().unwrap().profile.as_mut() {
+                    profile.entries = entries.clone();
                 }
-                Err(error) => {
-                    guard.profile_error = Some(error);
-                }
+                record_snapshots(&ctx, &entries);
+            }
+            Err(e) => {
+                ctx.log
+                    .log(&format!("instantánea de liga no refrescada: {e}"));
             }
         }
+        ctx.state.lock().unwrap().snapshot_refreshing = false;
         paint_personal(&ctx, &weak);
+        paint_bracket(&ctx, &weak);
+        paint_session(&ctx, &weak);
     });
 }
 
@@ -977,7 +1406,7 @@ fn fetch_recommendation(ctx: &AppCtx, weak: slint::Weak<AppWindow>, force: bool)
                 });
                 paint_source_block(&ctx, &weak);
                 ensure_profile(&ctx, &weak);
-                ensure_recent_matches(&ctx, &weak);
+                ensure_personal_data(&ctx, &weak);
                 paint_personal(&ctx, &weak);
                 refresh_draft(&ctx, &weak);
                 maybe_auto_apply(&ctx, &weak);
@@ -1139,15 +1568,11 @@ fn refresh_draft(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
             guard.settings.pool.clone(),
             guard.current_mode,
             guard.recommendation.clone(),
-            guard.profile.as_ref().map(|p| p.account.puuid.clone()),
-            guard
-                .matches_by_mode
-                .get(&guard.current_mode)
-                .cloned()
-                .unwrap_or_default(),
+            guard.profile.is_some(),
+            guard.personal_matches.clone(),
         )
     };
-    let (draft, dd, provider, pool, mode, recommendation, puuid, matches) = snapshot;
+    let (draft, dd, provider, pool, mode, recommendation, has_profile, matches) = snapshot;
     let ctx = ctx.clone();
     let weak = weak.clone();
     ctx.handle.clone().spawn(async move {
@@ -1231,10 +1656,15 @@ fn refresh_draft(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
-            let personal = puuid.as_ref().map(|puuid| {
-                let stats =
-                    personal_champion_stats(&matches, puuid, entry.champion_id, mode);
-                (stats.games, stats.wins)
+            let personal = has_profile.then(|| {
+                let mine: Vec<&PersonalMatch> = matches
+                    .iter()
+                    .filter(|m| m.mode == mode && m.champion_id == entry.champion_id)
+                    .collect();
+                (
+                    mine.len() as u64,
+                    mine.iter().filter(|m| m.win).count() as u64,
+                )
             });
             pool_data.push(PoolChampionData {
                 champion_id: entry.champion_id,
@@ -1545,7 +1975,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(&paths.data_dir)?;
 
     let log = Arc::new(DiagLog::new(paths.config_dir.join("rift-companion.log")));
-    log.log("arranque de Rift Companion 0.5");
+    log.log("arranque de Rift Companion 0.6");
 
     // Posición de ventana recordada entre sesiones.
     let window_path = paths.config_dir.join("window.json");
@@ -1662,6 +2092,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     ui.set_pool_text(SharedString::from(pool_to_text(&settings.pool).as_str()));
     ui.set_auto_apply(settings.auto_apply);
+    ui.set_guardrail_loss_input(SharedString::from(
+        settings.guardrail_loss_streak.to_string().as_str(),
+    ));
+    ui.set_guardrail_games_input(SharedString::from(
+        settings.guardrail_games_today.to_string().as_str(),
+    ));
     ui.set_tier_names(ModelRc::new(VecModel::from(
         TIERS
             .iter()
@@ -1687,6 +2123,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ui.set_selected_collector_mode_name(SharedString::from(collector_mode_label(collector_mode)));
     paint_bracket(&ctx, &ui.as_weak());
     paint_personal(&ctx, &ui.as_weak());
+    // Sesión y gráfica desde lo guardado en local, antes de cualquier red.
+    reload_local_session_data(&ctx);
+    update_guardrail(&ctx);
+    paint_session(&ctx, &ui.as_weak());
 
     // Inicialización: Data Dragon, proveedor y lista de campeones.
     {
@@ -1768,6 +2208,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut was_connected = false;
             let mut previous_phase = String::new();
             loop {
+                // Instantánea periódica como máximo cada 15 minutos con la
+                // app abierta (1 petición, con limitador), haya o no cliente.
+                {
+                    let guard = state.lock().unwrap();
+                    let now = rift_core::model::now_unix() as i64;
+                    if guard.profile.is_some()
+                        && guard.last_snapshot_attempt_unix > 0
+                        && now - guard.last_snapshot_attempt_unix >= 15 * 60
+                    {
+                        drop(guard);
+                        refresh_league_snapshot(&ctx, &weak);
+                    }
+                }
                 let result = async {
                     let client = LcuClient::connect()?;
                     client.champ_select_state().await
@@ -1790,6 +2243,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             )
                         {
                             fetch_postgame(&ctx, &weak);
+                            // Instantánea y sesión tras la partida: match-v5
+                            // tarda unos segundos en publicar el resultado.
+                            let ctx_after = ctx.clone();
+                            let weak_after = weak.clone();
+                            handle.spawn(async move {
+                                tokio::time::sleep(Duration::from_secs(20)).await;
+                                refresh_league_snapshot(&ctx_after, &weak_after);
+                                ensure_personal_data(&ctx_after, &weak_after);
+                            });
                         }
                         if champ_select.phase == "ChampSelect" && previous_phase != "ChampSelect" {
                             {
@@ -2178,6 +2640,43 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let ctx = ctx.clone();
         let weak = ui.as_weak();
+        ui.on_session_mode_selected(move |label| {
+            {
+                let mut guard = ctx.state.lock().unwrap();
+                guard.session_mode = collector_mode_from_label(label.as_str());
+            }
+            paint_session(&ctx, &weak);
+        });
+    }
+    {
+        let ctx = ctx.clone();
+        let weak = ui.as_weak();
+        ui.on_save_guardrail_clicked(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let parse = |value: SharedString| value.trim().parse::<u32>().unwrap_or(0).min(50);
+            let loss = parse(ui.get_guardrail_loss_input());
+            let games = parse(ui.get_guardrail_games_input());
+            {
+                let mut guard = ctx.state.lock().unwrap();
+                guard.settings.guardrail_loss_streak = loss;
+                guard.settings.guardrail_games_today = games;
+                // Si se apaga o cambia el umbral, el aviso visible se retira
+                // y se reevalúa con los nuevos valores.
+                guard.guardrail_alert = String::new();
+            }
+            ctx.save_settings();
+            ui.set_guardrail_loss_input(SharedString::from(loss.to_string().as_str()));
+            ui.set_guardrail_games_input(SharedString::from(games.to_string().as_str()));
+            ctx.log.log(&format!(
+                "guardarraíl guardado: derrotas seguidas {loss}, partidas hoy {games} (0 = apagado)"
+            ));
+            update_guardrail(&ctx);
+            paint_session(&ctx, &weak);
+        });
+    }
+    {
+        let ctx = ctx.clone();
+        let weak = ui.as_weak();
         ui.on_apply_situational_clicked(move || {
             let (variant, blocked) = {
                 let mut guard = ctx.state.lock().unwrap();
@@ -2258,7 +2757,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         guard.has_api_key = true;
                         guard.profile = None;
                         guard.profile_error = None;
-                        guard.matches_by_mode.clear();
                         platform
                     };
                     ctx.log.log(&format!(
@@ -2292,13 +2790,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         guard.has_api_key = false;
                         guard.profile = None;
                         guard.profile_error = None;
-                        guard.matches_by_mode.clear();
                     }
                     ctx.log.log("clave de Riot borrada del almacén del sistema");
                     ui.set_has_api_key(false);
                     ui.set_settings_status(SharedString::from("Clave borrada."));
                     paint_personal(&ctx, &weak);
                     paint_bracket(&ctx, &weak);
+                    paint_session(&ctx, &weak);
                 }
                 Err(e) => {
                     ui.set_settings_status(SharedString::from(e.to_string().as_str()));
@@ -2315,7 +2813,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let mut guard = ctx.state.lock().unwrap();
                     guard.settings.platform_id = platform.id.to_string();
                     guard.profile = None;
-                    guard.matches_by_mode.clear();
                     if guard.has_api_key {
                         guard.riot = riot_client_if_configured(
                             load_riot_api_key().ok().flatten().as_deref(),
@@ -2392,6 +2889,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .log(&format!("pool guardada: {} campeones", entries.len()));
             ui.set_pool_text(SharedString::from(pool_to_text(&entries).as_str()));
             paint_collector_status(&ctx, &weak);
+            paint_session(&ctx, &weak);
             ctx.state.lock().unwrap().draft_signature = String::new();
             refresh_draft(&ctx, &weak);
         });
@@ -2413,17 +2911,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             // Rol real si aparece en tus partidas recientes;
                             // si no, Central como marcador a ajustar.
                             let role = guard
-                                .matches_by_mode
-                                .values()
-                                .flat_map(|matches| matches.iter())
-                                .filter_map(|detail| {
-                                    detail.participant(&profile.account.puuid)
+                                .personal_matches
+                                .iter()
+                                .find(|m| {
+                                    m.champion_id == mastery.champion_id
+                                        && m.role != Role::Unknown
                                 })
-                                .find(|p| {
-                                    p.champion_id == mastery.champion_id
-                                        && p.role != Role::Unknown
-                                })
-                                .map(|p| p.role)
+                                .map(|m| m.role)
                                 .unwrap_or(Role::Mid);
                             lines.push(format!("{} {}", champion.name, role.label_es()));
                         }
@@ -2581,7 +3075,6 @@ async fn test_riot_connection(
         guard.has_api_key = true;
         guard.profile = None;
         guard.profile_error = None;
-        guard.matches_by_mode.clear();
     }
     ctx.save_settings();
     ctx.log.log(&format!(

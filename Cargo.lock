@@ -4328,8 +4328,9 @@ dependencies = [
 
 [[package]]
 name = "rift-companion"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
+ "chrono",
  "directories",
  "rift-core",
  "serde",
@@ -4341,7 +4342,7 @@ dependencies = [
 
 [[package]]
 name = "rift-core"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "keyring",
  "reqwest",

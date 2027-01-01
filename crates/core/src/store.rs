@@ -16,6 +16,7 @@ use crate::model::{
     now_unix, CounterEntry, RankedMode, Recommendation, RecommendationSource, Role,
 };
 use crate::riot::{MatchDetail, MatchTimeline};
+use crate::session::{LeagueSnapshot, PersonalMatch};
 use rusqlite::{params, Connection};
 use std::collections::HashMap;
 use std::path::Path;
@@ -268,6 +269,43 @@ impl Store {
             CREATE TABLE IF NOT EXISTS seed_players (
                 puuid TEXT PRIMARY KEY,
                 last_scanned_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS league_snapshots (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                mode TEXT NOT NULL,
+                tier TEXT NOT NULL,
+                rank TEXT NOT NULL,
+                league_points INTEGER NOT NULL,
+                wins INTEGER NOT NULL,
+                losses INTEGER NOT NULL,
+                taken_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_snapshots_mode_time
+                ON league_snapshots (mode, taken_at);
+            CREATE TABLE IF NOT EXISTS personal_matches (
+                match_id TEXT PRIMARY KEY,
+                mode TEXT NOT NULL,
+                champion_id INTEGER NOT NULL,
+                champion_name TEXT NOT NULL,
+                role TEXT NOT NULL,
+                win INTEGER NOT NULL,
+                kills INTEGER NOT NULL,
+                deaths INTEGER NOT NULL,
+                assists INTEGER NOT NULL,
+                cs INTEGER NOT NULL,
+                damage_to_champions INTEGER NOT NULL,
+                duration_secs INTEGER NOT NULL,
+                ended_at INTEGER NOT NULL,
+                enemy_champion_id INTEGER,
+                enemy_champion_name TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_personal_ended
+                ON personal_matches (ended_at);
+            CREATE TABLE IF NOT EXISTS guardrail_alerts (
+                day_start INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                threshold INTEGER NOT NULL,
+                PRIMARY KEY (day_start, kind, threshold)
             );",
         )
         .map_err(db_error)?;
@@ -412,6 +450,237 @@ impl Store {
         .unwrap_or(0)
     }
 
+    /// Guarda una instantánea de liga. Si la última guardada de ese modo
+    /// es idéntica (tier/división/LP/W/L), no duplica y devuelve `false`.
+    pub fn record_snapshot(&self, snapshot: &LeagueSnapshot) -> bool {
+        if let Some(last) = self.latest_snapshot(snapshot.mode) {
+            if last.same_league_state(snapshot) {
+                return false;
+            }
+        }
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "INSERT INTO league_snapshots
+             (mode, tier, rank, league_points, wins, losses, taken_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                snapshot.mode.slug(),
+                snapshot.tier,
+                snapshot.rank,
+                snapshot.league_points,
+                snapshot.wins,
+                snapshot.losses,
+                snapshot.taken_at_unix,
+            ],
+        )
+        .is_ok()
+    }
+
+    pub fn latest_snapshot(&self, mode: RankedMode) -> Option<LeagueSnapshot> {
+        self.snapshots(Some(mode), 0).into_iter().last()
+    }
+
+    /// Instantáneas desde `since_unix`, ordenadas de antigua a reciente.
+    pub fn snapshots(&self, mode: Option<RankedMode>, since_unix: i64) -> Vec<LeagueSnapshot> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = match conn.prepare(
+            "SELECT mode, tier, rank, league_points, wins, losses, taken_at
+             FROM league_snapshots
+             WHERE taken_at >= ?1 AND (?2 IS NULL OR mode = ?2)
+             ORDER BY taken_at ASC, id ASC",
+        ) {
+            Ok(stmt) => stmt,
+            Err(_) => return Vec::new(),
+        };
+        let mode_slug = mode.map(|m| m.slug());
+        let rows = stmt.query_map(params![since_unix, mode_slug], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, i64>(6)?,
+            ))
+        });
+        let mut snapshots = Vec::new();
+        if let Ok(rows) = rows {
+            for row in rows.flatten() {
+                let (mode, tier, rank, lp, wins, losses, taken_at) = row;
+                snapshots.push(LeagueSnapshot {
+                    mode: if mode == "flex" {
+                        RankedMode::Flex
+                    } else {
+                        RankedMode::SoloDuo
+                    },
+                    tier,
+                    rank,
+                    league_points: lp,
+                    wins,
+                    losses,
+                    taken_at_unix: taken_at,
+                });
+            }
+        }
+        snapshots
+    }
+
+    /// Guarda (o actualiza) el resumen de una partida tuya. Es la caché
+    /// que evita repedir tus partidas a Riot en cada arranque.
+    pub fn record_personal_match(&self, game: &PersonalMatch) {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = conn.execute(
+            "INSERT INTO personal_matches
+             (match_id, mode, champion_id, champion_name, role, win, kills,
+              deaths, assists, cs, damage_to_champions, duration_secs,
+              ended_at, enemy_champion_id, enemy_champion_name)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+             ON CONFLICT(match_id) DO UPDATE SET
+              mode = excluded.mode, champion_id = excluded.champion_id,
+              champion_name = excluded.champion_name, role = excluded.role,
+              win = excluded.win, kills = excluded.kills,
+              deaths = excluded.deaths, assists = excluded.assists,
+              cs = excluded.cs,
+              damage_to_champions = excluded.damage_to_champions,
+              duration_secs = excluded.duration_secs,
+              ended_at = excluded.ended_at,
+              enemy_champion_id = excluded.enemy_champion_id,
+              enemy_champion_name = excluded.enemy_champion_name",
+            params![
+                game.match_id,
+                game.mode.slug(),
+                game.champion_id,
+                game.champion_name,
+                game.role.slug(),
+                game.win as i64,
+                game.kills,
+                game.deaths,
+                game.assists,
+                game.cs,
+                game.damage_to_champions,
+                game.duration_secs,
+                game.ended_at_unix,
+                game.enemy_champion_id,
+                game.enemy_champion_name,
+            ],
+        );
+    }
+
+    pub fn has_personal_match(&self, match_id: &str) -> bool {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.query_row(
+            "SELECT 1 FROM personal_matches WHERE match_id = ?1",
+            params![match_id],
+            |_| Ok(()),
+        )
+        .is_ok()
+    }
+
+    /// Tus partidas guardadas, de la más reciente a la más antigua.
+    pub fn personal_matches(&self, limit: usize) -> Vec<PersonalMatch> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = match conn.prepare(
+            "SELECT match_id, mode, champion_id, champion_name, role, win,
+                    kills, deaths, assists, cs, damage_to_champions,
+                    duration_secs, ended_at, enemy_champion_id,
+                    enemy_champion_name
+             FROM personal_matches
+             ORDER BY ended_at DESC, match_id DESC
+             LIMIT ?1",
+        ) {
+            Ok(stmt) => stmt,
+            Err(_) => return Vec::new(),
+        };
+        let rows = stmt.query_map(params![limit as i64], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, i64>(6)?,
+                row.get::<_, i64>(7)?,
+                row.get::<_, i64>(8)?,
+                row.get::<_, i64>(9)?,
+                row.get::<_, i64>(10)?,
+                row.get::<_, i64>(11)?,
+                row.get::<_, i64>(12)?,
+                row.get::<_, Option<i64>>(13)?,
+                row.get::<_, Option<String>>(14)?,
+            ))
+        });
+        let mut matches = Vec::new();
+        if let Ok(rows) = rows {
+            for row in rows.flatten() {
+                let (
+                    match_id,
+                    mode,
+                    champion_id,
+                    champion_name,
+                    role,
+                    win,
+                    kills,
+                    deaths,
+                    assists,
+                    cs,
+                    damage,
+                    duration,
+                    ended_at,
+                    enemy_id,
+                    enemy_name,
+                ) = row;
+                matches.push(PersonalMatch {
+                    match_id,
+                    mode: if mode == "flex" {
+                        RankedMode::Flex
+                    } else {
+                        RankedMode::SoloDuo
+                    },
+                    champion_id,
+                    champion_name,
+                    role: Role::all_known()
+                        .into_iter()
+                        .find(|r| r.slug() == role)
+                        .unwrap_or(Role::Unknown),
+                    win: win != 0,
+                    kills,
+                    deaths,
+                    assists,
+                    cs,
+                    damage_to_champions: damage,
+                    duration_secs: duration,
+                    ended_at_unix: ended_at,
+                    enemy_champion_id: enemy_id,
+                    enemy_champion_name: enemy_name,
+                });
+            }
+        }
+        matches
+    }
+
+    /// ¿Ya se mostró hoy este aviso del guardarraíl?
+    pub fn guardrail_alert_shown(&self, day_start_unix: i64, kind: &str, threshold: u32) -> bool {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.query_row(
+            "SELECT 1 FROM guardrail_alerts
+             WHERE day_start = ?1 AND kind = ?2 AND threshold = ?3",
+            params![day_start_unix, kind, threshold as i64],
+            |_| Ok(()),
+        )
+        .is_ok()
+    }
+
+    pub fn mark_guardrail_alert(&self, day_start_unix: i64, kind: &str, threshold: u32) {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = conn.execute(
+            "INSERT OR IGNORE INTO guardrail_alerts (day_start, kind, threshold)
+             VALUES (?1, ?2, ?3)",
+            params![day_start_unix, kind, threshold as i64],
+        );
+    }
+
     pub fn aggregate(
         &self,
         champion_id: i64,
@@ -549,8 +818,10 @@ mod tests {
     use serde_json::json;
 
     fn temp_store() -> (Store, std::path::PathBuf) {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "rift-store-test-{}-{}",
+            "rift-store-test-{}-{}-{unique}",
             std::process::id(),
             now_unix()
         ));
@@ -630,6 +901,55 @@ mod tests {
         assert_eq!(rec.skill_order[0], "W");
         // Matchup con n=4 no llega al mínimo de counters locales.
         assert!(rec.weak_counters.is_empty() && rec.strong_counters.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn snapshots_dedupe_and_personal_matches_round_trip() {
+        let (store, dir) = temp_store();
+        let snap = |lp: i64, taken_at: i64| LeagueSnapshot {
+            mode: RankedMode::SoloDuo,
+            tier: "GOLD".into(),
+            rank: "II".into(),
+            league_points: lp,
+            wins: 60,
+            losses: 55,
+            taken_at_unix: taken_at,
+        };
+        assert!(store.record_snapshot(&snap(40, 1000)));
+        // Idéntica seguida: no duplica.
+        assert!(!store.record_snapshot(&snap(40, 2000)));
+        assert!(store.record_snapshot(&snap(62, 3000)));
+        let snapshots = store.snapshots(None, 0);
+        assert_eq!(snapshots.len(), 2);
+        assert_eq!(snapshots[1].league_points, 62);
+        assert_eq!(
+            store
+                .latest_snapshot(RankedMode::SoloDuo)
+                .unwrap()
+                .taken_at_unix,
+            3000
+        );
+        assert!(store.latest_snapshot(RankedMode::Flex).is_none());
+
+        let detail = warwick_match("EUW1_personal", true, 6631, 64);
+        let personal = PersonalMatch::from_detail(&detail, "p1").unwrap();
+        assert_eq!(personal.champion_name, "Warwick");
+        assert_eq!(personal.enemy_champion_name.as_deref(), Some("LeeSin"));
+        assert!(personal.ended_at_unix > 0);
+        assert!(!store.has_personal_match("EUW1_personal"));
+        store.record_personal_match(&personal);
+        assert!(store.has_personal_match("EUW1_personal"));
+        let loaded = store.personal_matches(10);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0], personal);
+
+        // Guardarraíl: una vez por umbral y día.
+        assert!(!store.guardrail_alert_shown(5000, "loss_streak", 3));
+        store.mark_guardrail_alert(5000, "loss_streak", 3);
+        assert!(store.guardrail_alert_shown(5000, "loss_streak", 3));
+        assert!(!store.guardrail_alert_shown(5000, "loss_streak", 4));
+        assert!(!store.guardrail_alert_shown(6000, "loss_streak", 3));
         let _ = std::fs::remove_dir_all(dir);
     }
 

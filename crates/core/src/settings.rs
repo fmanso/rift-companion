@@ -43,6 +43,12 @@ pub struct AppSettings {
     /// ranked. Desactivado por defecto; lo activa el usuario.
     #[serde(default)]
     pub auto_apply: bool,
+    /// Guardarraíl: avisar tras X derrotas seguidas. 0 = apagado.
+    #[serde(default)]
+    pub guardrail_loss_streak: u32,
+    /// Guardarraíl: avisar tras Y partidas ranked hoy. 0 = apagado.
+    #[serde(default)]
+    pub guardrail_games_today: u32,
 }
 
 fn default_platform() -> String {
@@ -69,6 +75,8 @@ impl Default for AppSettings {
             collector_division: default_division(),
             collector_queue_id: default_queue(),
             auto_apply: false,
+            guardrail_loss_streak: 0,
+            guardrail_games_today: 0,
         }
     }
 }

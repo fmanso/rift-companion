@@ -338,6 +338,20 @@ export component AppWindow inherits Window {
     in property <bool> show-postgame: false;
     in property <string> postgame-text: "";
 
+    // Sesión, LP, panel de pool y guardarraíl (v0.6)
+    in property <string> guardrail-alert: "";
+    in property <string> session-text: "";
+    in property <[string]> session-lines;
+    in property <string> session-mode-label: "Ranked Solo/Dúo";
+    in property <string> lp-graph-commands: "";
+    in property <string> lp-graph-note: "";
+    in property <string> lp-graph-max-label: "";
+    in property <string> lp-graph-min-label: "";
+    in property <string> pool-panel-note: "";
+    in property <[string]> pool-panel-lines;
+    in-out property <string> guardrail-loss-input: "0";
+    in-out property <string> guardrail-games-input: "0";
+
     // Asistente de draft y build situacional (v0.5)
     in-out property <bool> auto-apply: false;
     in property <bool> show-draft: false;
@@ -384,6 +398,8 @@ export component AppWindow inherits Window {
     callback open-settings-clicked();
     callback auto-apply-changed(bool);
     callback apply-situational-clicked();
+    callback session-mode-selected(string);
+    callback save-guardrail-clicked();
 
     // Contenedor raíz: esquinas redondeadas sobre fondo transparente.
     Rectangle {
@@ -546,6 +562,40 @@ export component AppWindow inherits Window {
                     }
                     MutedText {
                         text: "En selección ranked, aplica runas, hechizos e item set en cuanto la recomendación esté lista, una vez por campeón. Nunca en baneos ni fuera de Rankeds.";
+                    }
+                }
+            }
+
+            Card {
+                VerticalLayout {
+                    padding: 14px;
+                    spacing: 8px;
+                    SectionTitle { text: "GUARDARRAÍL"; }
+                    MutedText {
+                        text: "Aviso en la app, una vez por día, sin sonidos ni bloqueos. 0 = apagado.";
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        VerticalLayout {
+                            spacing: 4px;
+                            MutedText { text: "Derrotas seguidas"; }
+                            LineEdit {
+                                text <=> root.guardrail-loss-input;
+                                placeholder-text: "0";
+                            }
+                        }
+                        VerticalLayout {
+                            spacing: 4px;
+                            MutedText { text: "Partidas hoy"; }
+                            LineEdit {
+                                text <=> root.guardrail-games-input;
+                                placeholder-text: "0";
+                            }
+                        }
+                    }
+                    GhostButton {
+                        label: "Guardar guardarraíl";
+                        clicked => { root.save-guardrail-clicked(); }
                     }
                 }
             }
@@ -863,6 +913,99 @@ export component AppWindow inherits Window {
                             if !root.has-api-key: GhostButton {
                                 label: "Configurar clave de Riot";
                                 clicked => { root.open-settings-clicked(); }
+                            }
+                        }
+
+                        if root.guardrail-alert != "": Rectangle {
+                            border-radius: 12px;
+                            border-width: 1px;
+                            border-color: #c8aa6e;
+                            background: #2e2410;
+                            HorizontalLayout {
+                                padding: 12px;
+                                spacing: 10px;
+                                Text {
+                                    text: "⚠";
+                                    font-size: 16px;
+                                    vertical-alignment: center;
+                                }
+                                Text {
+                                    text: root.guardrail-alert;
+                                    color: #f0d9a0;
+                                    font-size: 13px;
+                                    font-weight: 700;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+
+                        VerticalLayout {
+                            spacing: 6px;
+                            SectionTitle { text: "SESIÓN DE HOY"; }
+                            MutedText {
+                                text: root.session-text;
+                                color: #d7e3f4;
+                                font-size: 14px;
+                            }
+                            for line in root.session-lines: MutedText {
+                                text: line;
+                                color: #d7e3f4;
+                                font-size: 12px;
+                            }
+                        }
+
+                        VerticalLayout {
+                            spacing: 6px;
+                            SectionTitle { text: "PROGRESO DE LP · ÚLTIMOS 30 DÍAS"; }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                alignment: start;
+                                GhostButton {
+                                    width: 150px;
+                                    label: (root.session-mode-label == "Ranked Solo/Dúo" ? "● " : "") + "Solo/Dúo";
+                                    clicked => { root.session-mode-selected("Ranked Solo/Dúo"); }
+                                }
+                                GhostButton {
+                                    width: 120px;
+                                    label: (root.session-mode-label == "Ranked Flex" ? "● " : "") + "Flex";
+                                    clicked => { root.session-mode-selected("Ranked Flex"); }
+                                }
+                            }
+                            if root.lp-graph-commands != "": VerticalLayout {
+                                spacing: 2px;
+                                MutedText { text: root.lp-graph-max-label; font-size: 11px; }
+                                Rectangle {
+                                    height: 110px;
+                                    border-radius: 10px;
+                                    background: #0a1a2e;
+                                    border-width: 1px;
+                                    border-color: #c8aa6e33;
+                                    Path {
+                                        width: parent.width;
+                                        height: parent.height;
+                                        viewbox-x: 0;
+                                        viewbox-y: 0;
+                                        viewbox-width: 220;
+                                        viewbox-height: 40;
+                                        stroke: #0ac8b9;
+                                        stroke-width: 2px;
+                                        fill: transparent;
+                                        commands: root.lp-graph-commands;
+                                    }
+                                }
+                                MutedText { text: root.lp-graph-min-label; font-size: 11px; }
+                            }
+                            if root.lp-graph-note != "": MutedText { text: root.lp-graph-note; }
+                        }
+
+                        VerticalLayout {
+                            spacing: 6px;
+                            SectionTitle { text: "PANEL DE TU POOL · " + root.session-mode-label; }
+                            if root.pool-panel-note != "": MutedText { text: root.pool-panel-note; }
+                            for line in root.pool-panel-lines: MutedText {
+                                text: line;
+                                color: #d7e3f4;
+                                font-size: 12px;
                             }
                         }
 
