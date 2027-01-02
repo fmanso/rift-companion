@@ -64,7 +64,7 @@ fuentes— vive plegado a un clic. Diseño y decisiones en
   enemigas) es una heurística desde Data Dragon y tablas explícitas, y
   se etiqueta como tal.
 - **Variantes de build (v0.8)**: en Partida, selector compacto sobre la
-  build con hasta cinco opciones, cada una con fuente, winrate/muestra
+  build con hasta seis opciones, cada una con fuente, winrate/muestra
   cuando existen, una línea de cuándo elegirla y qué cambia respecto a
   la principal. **Principal**: la que manda según la regla de fuente.
   **Contra este equipo**: la adaptación situacional (botas según daño
@@ -94,7 +94,29 @@ fuentes— vive plegado a un clic. Diseño y decisiones en
   la otra se menciona sin mezclarse. Nunca es la recomendada ni la
   elige el auto-aplicar; la página se nombra «RC · Warwick JG EXP».
   Sin candidata, el plegable de fuente lo dice: sin off-meta con
-  muestra suficiente.
+  muestra suficiente. Desde la v0.17 también entran las alternativas
+  de cuarto/quinto objeto de OP.GG (listas por hueco con
+  pick/win/muestra), comparadas contra la opción principal de su
+  mismo hueco: la Experimental puede salir en el selector manual,
+  sin colector ni draft.
+- **Challenger (v0.17)**: una variante más con la build que OP.GG
+  agrega solo de Challenger (parámetro `tier`), con caché separada
+  por tier y el mismo TTL que la principal. Solo si difiere de la
+  principal y con muestra mínima (n≥100: en campeones poco jugados
+  ese tier tiene un puñado de partidas y sería ruido). Nunca es la
+  recomendada automática —es para probar— y la página se nombra
+  «RC · Warwick JG CH». Sin datos Challenger, no aparece.
+- **Interfaz responsive y tooltips (v0.17)**: a anchos estrechos
+  (<1120px) el raíl de draft/matchups pasa debajo de la build en el
+  mismo scroll en vez de cortarse, y la cabecera envuelve sin
+  solapar el winrate con «Automático». El tooltip es ahora una
+  tarjeta opaca de máximo 340px anclada junto al icono (debajo si
+  cabe, encima si no, recortada a los bordes), con icono, nombre,
+  coste/enfriamiento como pastilla, estadísticas en líneas cortas y
+  descripción completa; se oculta con un pequeño retardo para no
+  parpadear entre iconos. Los nombres de runas, objetos y hechizos
+  de la build se muestran en español (es_ES de Data Dragon) cuando
+  están disponibles, con respaldo en inglés.
 - **Meta y pro (v0.9)**: en Progreso, tarjeta **Meta** con la tier list
   de OP.GG por carril (tier, ranking, winrate y pickrate; tu pool
   destacada con ★), con caché de 24 h y selector de rol. Al cambiar de

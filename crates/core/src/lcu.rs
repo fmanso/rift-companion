@@ -35,6 +35,7 @@ fn variant_suffix(rec: &Recommendation) -> &'static str {
         Some(label) if label.starts_with("Contra") => " VS",
         Some(label) if label.starts_with("Mayor") => " WR",
         Some(label) if label.starts_with("Experimental") => " EXP",
+        Some(label) if label.starts_with("Challenger") => " CH",
         Some(label) if label.starts_with("Pro") => " PRO",
         Some(_) => " *",
         None => "",
@@ -1066,6 +1067,12 @@ mod tests {
         assert_eq!(
             item_set_title(&rec),
             "Rift Companion · Warwick Jungla · OP.GG · Experimental"
+        );
+        rec.variant_label = Some("Challenger".into());
+        assert_eq!(rune_page_name(&rec), "RC · Warwick JG CH");
+        assert_eq!(
+            item_set_title(&rec),
+            "Rift Companion · Warwick Jungla · OP.GG · Challenger"
         );
         rec.variant_label = Some("Mayor winrate".into());
         rec.champion_name = "Nunu y Willump".into();

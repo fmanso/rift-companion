@@ -14,6 +14,9 @@
 //!   OP.GG no se construye: su payload trae la build principal y
 //!   opciones por hueco, no variantes completas con winrate, y no se
 //!   inventan estadísticas. Sin datos, no aparece y se dice por qué.
+//! - **Challenger** (v0.17): build de OP.GG filtrada a Challenger,
+//!   solo si difiere de la principal y con muestra mínima (n≥100);
+//!   nunca recomendada automática, es para probar.
 //! - **Experimental** (v0.16): off-meta descubierto desde los datos.
 //!   Una pieza poco jugada (pick/cuota <15 % o como mucho la mitad
 //!   que la principal, y nunca ≥35 %) con muestra suficiente
@@ -37,6 +40,7 @@ pub enum VariantId {
     VersusTeam,
     BestWinRate,
     Experimental,
+    Challenger,
     Pro,
 }
 
@@ -47,6 +51,7 @@ impl VariantId {
             Self::VersusTeam => "Contra este equipo",
             Self::BestWinRate => "Mayor winrate",
             Self::Experimental => "Experimental",
+            Self::Challenger => "Challenger",
             Self::Pro => "Pro",
         }
     }
@@ -59,6 +64,7 @@ impl VariantId {
             Self::VersusTeam => Some("Contra este equipo"),
             Self::BestWinRate => Some("Mayor winrate"),
             Self::Experimental => Some("Experimental"),
+            Self::Challenger => Some("Challenger"),
             Self::Pro => Some("Pro"),
         }
     }
@@ -184,6 +190,10 @@ pub const OFF_META_RARE_PICK_RATE: f64 = 0.15;
 pub const OFF_META_OPGG_MIN_SAMPLE: u64 = 1000;
 pub const OFF_META_LOCAL_MIN_SAMPLE: u64 = 50;
 
+/// Muestra mínima de la variante Challenger (v0.17): por debajo, la
+/// build de ese tier es ruido de unas pocas partidas.
+pub const CHALLENGER_MIN_SAMPLE: u64 = 100;
+
 fn off_meta_is_rare(candidate: &OffMetaCandidate) -> bool {
     let Some(pick) = candidate.pick_rate else {
         return false;
@@ -237,15 +247,32 @@ fn apply_off_meta(main: &Recommendation, candidate: &OffMetaCandidate) -> Option
             .retain(|id| !core.contains(id) && Some(*id) != boots);
     } else {
         let item = candidate.item_id?;
-        // Objeto final raro de tu bracket: entra en el núcleo en
-        // lugar del último objeto principal.
         if rec.core_item_ids.contains(&item) {
             return None;
         }
-        if let Some(last) = rec.core_item_ids.last_mut() {
-            *last = item;
-        } else {
-            rec.core_item_ids = vec![item];
+        match candidate.slot {
+            // Alternativa de hueco OP.GG (v0.17): ocupa su hueco de
+            // compra. Si el núcleo principal no llega a ese hueco
+            // (suele traer tres objetos), se añade como siguiente
+            // objeto; si llega, sustituye el de esa posición.
+            Some(slot) => {
+                let index = usize::from(slot.saturating_sub(1));
+                if index < rec.core_item_ids.len() {
+                    rec.core_item_ids[index] = item;
+                } else {
+                    rec.core_item_ids.push(item);
+                }
+                rec.purchase_order_ids = Vec::new();
+            }
+            // Objeto final raro de tu bracket: entra en el núcleo en
+            // lugar del último objeto principal.
+            None => {
+                if let Some(last) = rec.core_item_ids.last_mut() {
+                    *last = item;
+                } else {
+                    rec.core_item_ids = vec![item];
+                }
+            }
         }
         rec.situational_item_ids.retain(|id| *id != item);
     }
@@ -412,8 +439,11 @@ pub fn build_variants(
         .filter(|candidate| {
             candidate.sample_size >= off_meta_min_sample(candidate)
                 && off_meta_is_rare(candidate)
-                && match main_adjusted {
-                    Some(main_rate) => candidate.adjusted_win_rate() >= main_rate - 1e-9,
+                // Contra la opción principal comparable si la fuente
+                // la da (mismo hueco, v0.17); si no, contra el
+                // winrate ajustado global de la principal.
+                && match candidate.principal_adjusted_win_rate.or(main_adjusted) {
+                    Some(reference) => candidate.adjusted_win_rate() >= reference - 1e-9,
                     None => candidate.adjusted_win_rate() >= 0.5,
                 }
         })
@@ -486,6 +516,42 @@ pub fn build_variants(
             None
         }
     };
+
+    // Challenger (v0.17): la build que OP.GG agrega solo de
+    // Challenger. Muestra mínima porque en campeones poco jugados
+    // ese tier puede tener un puñado de partidas (Warwick jungla:
+    // core con play=2 al verificarlo) y eso no es una build, es
+    // ruido. Nunca recomendada automática: es para probar, esté tu
+    // bracket donde esté.
+    if let Some(challenger) = &bundle.challenger {
+        if challenger.sample_size.unwrap_or(0) >= CHALLENGER_MIN_SAMPLE
+            && build_differs(main, challenger)
+        {
+            let mut rec = challenger.clone();
+            rec.variant_label = VariantId::Challenger.label().map(str::to_string);
+            rec.off_meta_candidates = Vec::new();
+            let figures = match (rec.win_rate, rec.sample_size) {
+                (Some(rate), Some(n)) => format!("{:.1}% WR · n={n}", rate * 100.0),
+                (_, Some(n)) => format!("n={n}"),
+                _ => "sin muestra publicada".to_string(),
+            };
+            rec.source_note = Some(format!(
+                "Build de Challenger según OP.GG ({figures}), frente a la \
+                 principal de todos los tiers. Para probar: en tu bracket \
+                 puede no rendir igual."
+            ));
+            let changes = describe_changes(main, &rec, &item_name_of);
+            variants.push(BuildVariant {
+                id: VariantId::Challenger,
+                title: VariantId::Challenger.title_es(),
+                when_es: format!("Lo que construyen los Challenger: {figures}. Para probar."),
+                recommended: false,
+                recommend_reason: None,
+                changes,
+                recommendation: rec,
+            });
+        }
+    }
 
     // Pro: solo si Leaguepedia dio una build completa y reciente
     // (la cualificación vive en leaguepedia::build_pro_recommendation)
@@ -597,6 +663,7 @@ mod tests {
             main,
             contrast: None,
             winrate_alternative: None,
+            challenger: None,
             decision_note: String::new(),
         }
     }
@@ -806,6 +873,8 @@ mod tests {
             rune_ids: vec![8010, 9111, 9104, 8299, 8232, 8234, 5005, 5008, 5001],
             core_item_ids: Vec::new(),
             item_id: None,
+            slot: None,
+            principal_adjusted_win_rate: None,
         }
     }
 
@@ -919,11 +988,96 @@ mod tests {
             rune_ids: Vec::new(),
             core_item_ids: Vec::new(),
             item_id: Some(3065),
+            slot: None,
+            principal_adjusted_win_rate: None,
         }];
         let set = build(&bundle(main), &TeamComposition::default());
         let exp = set.get(VariantId::Experimental).expect("variante EXP");
         assert_eq!(exp.recommendation.core_item_ids, vec![6631, 3153, 3065]);
         assert!(exp.when_es.contains("tu bracket"), "{}", exp.when_es);
+    }
+
+    #[test]
+    fn experimental_from_opgg_slot_works_without_collector_or_draft() {
+        // Selector manual: sin draft ni colector, la alternativa de
+        // cuarto objeto de OP.GG basta. Cualifica contra la opción
+        // principal de su hueco (0.55 ajustado), aunque el winrate
+        // global de la principal sea mayor.
+        let mut main = rec(RecommendationSource::Opgg, 0.60, 100_000);
+        main.off_meta_candidates = vec![OffMetaCandidate {
+            source: RecommendationSource::Opgg,
+            detail: "cuarto objeto poco jugado en OP.GG".into(),
+            pick_rate: Some(0.08),
+            principal_pick_rate: Some(0.26),
+            sample_size: 2000,
+            win_rate: 0.60,
+            primary_style_id: None,
+            sub_style_id: None,
+            rune_ids: Vec::new(),
+            core_item_ids: Vec::new(),
+            item_id: Some(3089),
+            slot: Some(4),
+            principal_adjusted_win_rate: Some(0.55),
+        }];
+        let set = build(&bundle(main.clone()), &TeamComposition::default());
+        let exp = set
+            .get(VariantId::Experimental)
+            .expect("variante EXP de hueco");
+        // El núcleo principal trae tres objetos: el cuarto se añade.
+        assert_eq!(
+            exp.recommendation.core_item_ids,
+            vec![6631, 3153, 6333, 3089]
+        );
+        assert!(exp.when_es.contains("cuarto objeto"), "{}", exp.when_es);
+        assert!(!exp.recommended);
+
+        // Si no iguala a la principal de su hueco, no entra aunque
+        // supere el winrate global.
+        main.off_meta_candidates[0].principal_adjusted_win_rate = Some(0.62);
+        let set = build(&bundle(main), &TeamComposition::default());
+        assert!(set.get(VariantId::Experimental).is_none());
+    }
+
+    #[test]
+    fn challenger_variant_differs_equal_and_small_sample() {
+        // Difiere y con muestra: entra, nunca recomendada.
+        let mut bundle = bundle(rec(RecommendationSource::Opgg, 0.51, 100_000));
+        let mut challenger = rec(RecommendationSource::Opgg, 0.54, 850);
+        challenger.core_item_ids = vec![6631, 3053, 3153];
+        challenger.purchase_order_ids = vec![6631, 3111, 3053, 3153];
+        bundle.challenger = Some(challenger.clone());
+        let set = build(&bundle, &TeamComposition::default());
+        let ch = set.get(VariantId::Challenger).expect("variante Challenger");
+        assert!(!ch.recommended);
+        assert_eq!(set.recommended().id, VariantId::Principal);
+        assert_eq!(
+            ch.recommendation.variant_label.as_deref(),
+            Some("Challenger")
+        );
+        assert!(ch.when_es.contains("n=850"), "{}", ch.when_es);
+        assert_eq!(
+            auto_apply_variant(&set, None, None),
+            Some(VariantId::Principal)
+        );
+
+        // Igual que la principal: no es una opción distinta.
+        bundle.challenger = Some(rec(RecommendationSource::Opgg, 0.54, 850));
+        assert!(build(&bundle, &TeamComposition::default())
+            .get(VariantId::Challenger)
+            .is_none());
+
+        // Muestra diminuta (el caso real Warwick): ruido, fuera.
+        challenger.sample_size = Some(16);
+        bundle.challenger = Some(challenger);
+        assert!(build(&bundle, &TeamComposition::default())
+            .get(VariantId::Challenger)
+            .is_none());
+
+        // Sin datos Challenger: no aparece y no se inventa.
+        bundle.challenger = None;
+        assert!(build(&bundle, &TeamComposition::default())
+            .get(VariantId::Challenger)
+            .is_none());
     }
 
     #[test]

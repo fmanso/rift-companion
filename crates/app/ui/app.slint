@@ -18,6 +18,7 @@ export struct IconItem {
     // Vacío = sin tooltip (p. ej. iconos de campeón).
     tooltip-title: string,
     tooltip-subtitle: string,
+    tooltip-stats: string,
     tooltip-body: string,
 }
 
@@ -237,24 +238,20 @@ component VariantCard inherits Rectangle {
         padding: 10px;
         spacing: 3px;
         alignment: start;
-        HorizontalLayout {
-            spacing: 6px;
-            alignment: start;
-            Text {
-                text: root.item.title;
-                color: root.item.selected ? Theme.gold-soft : Theme.text;
-                font-size: Theme.fs-body;
-                font-weight: 800;
-                overflow: elide;
-                horizontal-stretch: 1;
-                min-width: 0px;
-            }
-            if root.item.recommended: Text {
-                text: "Recomendada";
-                color: Theme.teal;
-                font-size: Theme.fs-caption;
-                font-weight: 800;
-            }
+        Text {
+            text: root.item.title;
+            color: root.item.selected ? Theme.gold-soft : Theme.text;
+            font-size: Theme.fs-body;
+            font-weight: 800;
+            wrap: word-wrap;
+            min-width: 0px;
+        }
+        if root.item.recommended: Text {
+            text: "Recomendada";
+            color: Theme.teal;
+            font-size: Theme.fs-caption;
+            font-weight: 800;
+            wrap: word-wrap;
         }
         Caption { text: root.item.meta; }
     }
@@ -283,7 +280,7 @@ component ProgressBar inherits Rectangle {
 component Badge inherits Rectangle {
     in property <string> label;
     in property <color> accent: Theme.teal;
-    width: badge-text.preferred-width + 18px;
+    width: min(badge-text.preferred-width + 18px, 300px);
     height: 24px;
     border-radius: 12px;
     background: #0ac8b91a;
@@ -296,6 +293,9 @@ component Badge inherits Rectangle {
         font-weight: 700;
         horizontal-alignment: center;
         vertical-alignment: center;
+        overflow: elide;
+        width: parent.width - 12px;
+        x: 6px;
     }
 }
 
@@ -359,12 +359,12 @@ component EmptyState inherits VerticalLayout {
 // Icono con nombre corto debajo (runas, hechizos, objetos).
 component IconTile inherits VerticalLayout {
     in property <IconItem> item;
-    callback tooltip-shown(string, string, string);
-    callback tooltip-hidden();
+    callback tooltip-shown(image, string, string, string, string, length, length, length, length);
+    callback tooltip-hidden(string);
     width: 58px;
     spacing: 4px;
     alignment: start;
-    Rectangle {
+    icon-box := Rectangle {
         width: 44px;
         height: 44px;
         x: (parent.width - self.width) / 2;
@@ -387,18 +387,19 @@ component IconTile inherits VerticalLayout {
             horizontal-alignment: center;
             vertical-alignment: center;
         }
-        // Tooltip al pasar el ratón o tocar (v0.15).
+        // Tooltip anclado al icono (v0.17): pasa icono, textos y la
+        // posición absoluta del icono para posicionar la tarjeta.
         if root.item.tooltip-title != "": TouchArea {
             mouse-cursor: pointer;
             changed has-hover => {
                 if (self.has-hover) {
-                    root.tooltip-shown(root.item.tooltip-title, root.item.tooltip-subtitle, root.item.tooltip-body);
+                    root.tooltip-shown(root.item.icon, root.item.tooltip-title, root.item.tooltip-subtitle, root.item.tooltip-stats, root.item.tooltip-body, icon-box.absolute-position.x, icon-box.absolute-position.y, icon-box.width, icon-box.height);
                 } else {
-                    root.tooltip-hidden();
+                    root.tooltip-hidden(root.item.tooltip-title);
                 }
             }
             clicked => {
-                root.tooltip-shown(root.item.tooltip-title, root.item.tooltip-subtitle, root.item.tooltip-body);
+                root.tooltip-shown(root.item.icon, root.item.tooltip-title, root.item.tooltip-subtitle, root.item.tooltip-stats, root.item.tooltip-body, icon-box.absolute-position.x, icon-box.absolute-position.y, icon-box.width, icon-box.height);
             }
         }
     }
@@ -414,8 +415,8 @@ component IconTile inherits VerticalLayout {
 component ItemGroup inherits VerticalLayout {
     in property <string> title;
     in property <[IconItem]> items;
-    callback tooltip-shown(string, string, string);
-    callback tooltip-hidden();
+    callback tooltip-shown(image, string, string, string, string, length, length, length, length);
+    callback tooltip-hidden(string);
     spacing: 8px;
     Label { text: root.title; }
     if root.items.length == 0: Caption { text: "Sin datos."; }
@@ -424,8 +425,8 @@ component ItemGroup inherits VerticalLayout {
         alignment: start;
         for item in root.items: IconTile {
             item: item;
-            tooltip-shown(title, subtitle, body) => { root.tooltip-shown(title, subtitle, body); }
-            tooltip-hidden => { root.tooltip-hidden(); }
+            tooltip-shown(icon, title, subtitle, stats, body, x, y, w, h) => { root.tooltip-shown(icon, title, subtitle, stats, body, x, y, w, h); }
+            tooltip-hidden(title) => { root.tooltip-hidden(title); }
         }
     }
 }
@@ -435,8 +436,8 @@ component ItemGroup inherits VerticalLayout {
 // como opciones, sin número.
 component PurchaseSequence inherits VerticalLayout {
     in property <[IconItem]> items;
-    callback tooltip-shown(string, string, string);
-    callback tooltip-hidden();
+    callback tooltip-shown(image, string, string, string, string, length, length, length, length);
+    callback tooltip-hidden(string);
     spacing: 6px;
     Label { text: "ORDEN DE COMPRA"; }
     if root.items.length == 0: Caption { text: "Sin datos."; }
@@ -459,7 +460,7 @@ component PurchaseSequence inherits VerticalLayout {
                 vertical-alignment: center;
             }
         }
-        Rectangle {
+        icon-box := Rectangle {
             width: 44px;
             height: 44px;
             border-radius: 10px;
@@ -485,13 +486,13 @@ component PurchaseSequence inherits VerticalLayout {
                 mouse-cursor: pointer;
                 changed has-hover => {
                     if (self.has-hover) {
-                        root.tooltip-shown(item.tooltip-title, item.tooltip-subtitle, item.tooltip-body);
+                        root.tooltip-shown(item.icon, item.tooltip-title, item.tooltip-subtitle, item.tooltip-stats, item.tooltip-body, icon-box.absolute-position.x, icon-box.absolute-position.y, icon-box.width, icon-box.height);
                     } else {
-                        root.tooltip-hidden();
+                        root.tooltip-hidden(item.tooltip-title);
                     }
                 }
                 clicked => {
-                    root.tooltip-shown(item.tooltip-title, item.tooltip-subtitle, item.tooltip-body);
+                    root.tooltip-shown(item.icon, item.tooltip-title, item.tooltip-subtitle, item.tooltip-stats, item.tooltip-body, icon-box.absolute-position.x, icon-box.absolute-position.y, icon-box.width, icon-box.height);
                 }
             }
         }
@@ -503,6 +504,7 @@ component PurchaseSequence inherits VerticalLayout {
             vertical-alignment: center;
             overflow: elide;
             horizontal-stretch: 1;
+            min-width: 0px;
         }
     }
 }
@@ -511,8 +513,8 @@ component PurchaseSequence inherits VerticalLayout {
 component RuneRows inherits VerticalLayout {
     in property <[IconItem]> primary;
     in property <[IconItem]> secondary;
-    callback tooltip-shown(string, string, string);
-    callback tooltip-hidden();
+    callback tooltip-shown(image, string, string, string, string, length, length, length, length);
+    callback tooltip-hidden(string);
     spacing: 8px;
     Label { text: "RUNAS"; }
     HorizontalLayout {
@@ -520,8 +522,8 @@ component RuneRows inherits VerticalLayout {
         alignment: start;
         for item in root.primary: IconTile {
             item: item;
-            tooltip-shown(title, subtitle, body) => { root.tooltip-shown(title, subtitle, body); }
-            tooltip-hidden => { root.tooltip-hidden(); }
+            tooltip-shown(icon, title, subtitle, stats, body, x, y, w, h) => { root.tooltip-shown(icon, title, subtitle, stats, body, x, y, w, h); }
+            tooltip-hidden(title) => { root.tooltip-hidden(title); }
         }
     }
     HorizontalLayout {
@@ -529,8 +531,8 @@ component RuneRows inherits VerticalLayout {
         alignment: start;
         for item in root.secondary: IconTile {
             item: item;
-            tooltip-shown(title, subtitle, body) => { root.tooltip-shown(title, subtitle, body); }
-            tooltip-hidden => { root.tooltip-hidden(); }
+            tooltip-shown(icon, title, subtitle, stats, body, x, y, w, h) => { root.tooltip-shown(icon, title, subtitle, stats, body, x, y, w, h); }
+            tooltip-hidden(title) => { root.tooltip-hidden(title); }
         }
     }
 }
@@ -584,12 +586,15 @@ component MatchupList inherits VerticalLayout {
                 vertical-alignment: center;
                 overflow: elide;
                 horizontal-stretch: 1;
+                min-width: 0px;
             }
             Text {
                 text: item.detail;
                 color: Theme.text-2;
                 font-size: Theme.fs-badge;
                 vertical-alignment: center;
+                overflow: elide;
+                min-width: 0px;
             }
         }
     }
@@ -887,10 +892,22 @@ export component AppWindow inherits Window {
     in property <string> patch-notes-title: "";
     in property <[string]> patch-notes-lines;
     in property <string> patch-notes-note: "";
-    // Tooltip flotante de objeto/runa/hechizo (v0.15).
+    // Tooltip anclado al icono (v0.17): textos, icono y ancla en
+    // coordenadas de ventana. hide-pending retrasa el ocultado para
+    // que mover el ratón entre iconos no parpadee.
     in-out property <string> tooltip-title: "";
     in-out property <string> tooltip-subtitle: "";
+    in-out property <string> tooltip-stats: "";
     in-out property <string> tooltip-body: "";
+    in-out property <image> tooltip-icon;
+    in-out property <length> tooltip-anchor-x: 0px;
+    in-out property <length> tooltip-anchor-y: 0px;
+    in-out property <length> tooltip-anchor-w: 44px;
+    in-out property <length> tooltip-anchor-h: 44px;
+    property <bool> tooltip-hide-pending: false;
+    // Ventana estrecha (v0.17): el raíl derecho pasa debajo de la
+    // build en vez de cortarse por el borde.
+    property <bool> narrow: root.width < 1120px;
     in property <string> meta-role-label: "Jungla";
     in property <string> meta-note: "";
     in property <[string]> meta-lines;
@@ -999,8 +1016,27 @@ export component AppWindow inherits Window {
     callback import-backup-clicked();
     callback copy-diagnostics-clicked();
     callback dismiss-patch-notes-clicked();
-    callback icon-tooltip-shown(string, string, string);
-    callback icon-tooltip-hidden();
+    callback icon-tooltip-shown(image, string, string, string, string, length, length, length, length);
+    icon-tooltip-shown(icon, title, subtitle, stats, body, x, y, w, h) => {
+        root.tooltip-hide-pending = false;
+        root.tooltip-icon = icon;
+        root.tooltip-title = title;
+        root.tooltip-subtitle = subtitle;
+        root.tooltip-stats = stats;
+        root.tooltip-body = body;
+        root.tooltip-anchor-x = x;
+        root.tooltip-anchor-y = y;
+        root.tooltip-anchor-w = w;
+        root.tooltip-anchor-h = h;
+    }
+    callback icon-tooltip-hidden(string);
+    icon-tooltip-hidden(title) => {
+        // Solo oculta si el que sale es el que se está mostrando:
+        // al pasar de un icono a otro, el shown nuevo ya mandó.
+        if (title == root.tooltip-title) {
+            root.tooltip-hide-pending = true;
+        }
+    }
 
     // La escala vive en Theme (la usan todos los componentes); la
     // ventana la expone para que Rust la fije al arrancar y al
@@ -1249,15 +1285,18 @@ export component AppWindow inherits Window {
                                             color: Theme.text-2;
                                             font-size: Theme.fs-subtitle;
                                             vertical-alignment: center;
+                                            overflow: elide;
+                                            min-width: 0px;
                                         }
                                         if root.source-badge != "": Badge { label: root.source-badge; }
-                                        if root.winrate-label != "": Text {
-                                            text: root.winrate-label;
-                                            color: Theme.teal;
-                                            font-size: Theme.fs-subtitle;
-                                            font-weight: 700;
-                                            vertical-alignment: center;
-                                        }
+                                    }
+                                    if root.winrate-label != "": Text {
+                                        text: root.winrate-label;
+                                        color: Theme.teal;
+                                        font-size: Theme.fs-subtitle;
+                                        font-weight: 700;
+                                        overflow: elide;
+                                        min-width: 0px;
                                     }
                                 }
                                 VerticalLayout {
@@ -1326,16 +1365,19 @@ export component AppWindow inherits Window {
                             }
                         }
 
-                        HorizontalLayout {
+                        // Build + raíl: en ancho, dos columnas; en
+                        // estrecho (<1120px) el raíl pasa debajo de
+                        // la build en el mismo scroll, sin cortes.
+                        ScrollView {
                             vertical-stretch: 1;
-                            spacing: 14px;
-
-                            // Build: lo que se aplica, en iconos.
-                            ScrollView {
-                                horizontal-stretch: 1;
-                                min-width: 0px;
-                                horizontal-scrollbar-policy: always-off;
+                            horizontal-scrollbar-policy: always-off;
+                            GridLayout {
+                                spacing: 14px;
                                 VerticalLayout {
+                                    row: 0;
+                                    col: 0;
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
                                     spacing: 14px;
                                     alignment: start;
                                     Card {
@@ -1364,8 +1406,8 @@ export component AppWindow inherits Window {
                                         if root.rune-items.length > 0: RuneRows {
                                             primary: root.rune-primary-items;
                                             secondary: root.rune-secondary-items;
-                                            tooltip-shown(title, subtitle, body) => { root.icon-tooltip-shown(title, subtitle, body); }
-                                            tooltip-hidden => { root.icon-tooltip-hidden(); }
+                                            tooltip-shown(icon, title, subtitle, stats, body, x, y, w, h) => { root.icon-tooltip-shown(icon, title, subtitle, stats, body, x, y, w, h); }
+                                            tooltip-hidden(title) => { root.icon-tooltip-hidden(title); }
                                         }
                                         if root.rune-items.length > 0: Divider { }
                                         if root.rune-items.length > 0: HorizontalLayout {
@@ -1374,8 +1416,8 @@ export component AppWindow inherits Window {
                                             ItemGroup {
                                                 title: "HECHIZOS";
                                                 items: root.spell-items;
-                                                tooltip-shown(title, subtitle, body) => { root.icon-tooltip-shown(title, subtitle, body); }
-                                                tooltip-hidden => { root.icon-tooltip-hidden(); }
+                                                tooltip-shown(icon, title, subtitle, stats, body, x, y, w, h) => { root.icon-tooltip-shown(icon, title, subtitle, stats, body, x, y, w, h); }
+                                                tooltip-hidden(title) => { root.icon-tooltip-hidden(title); }
                                             }
                                             VerticalLayout {
                                                 spacing: 8px;
@@ -1397,13 +1439,13 @@ export component AppWindow inherits Window {
                                         if root.rune-items.length > 0: ItemGroup {
                                                 title: "INICIO";
                                                 items: root.starter-items;
-                                                tooltip-shown(title, subtitle, body) => { root.icon-tooltip-shown(title, subtitle, body); }
-                                                tooltip-hidden => { root.icon-tooltip-hidden(); }
+                                                tooltip-shown(icon, title, subtitle, stats, body, x, y, w, h) => { root.icon-tooltip-shown(icon, title, subtitle, stats, body, x, y, w, h); }
+                                                tooltip-hidden(title) => { root.icon-tooltip-hidden(title); }
                                             }
                                         if root.rune-items.length > 0: PurchaseSequence {
                                             items: root.purchase-items;
-                                            tooltip-shown(title, subtitle, body) => { root.icon-tooltip-shown(title, subtitle, body); }
-                                            tooltip-hidden => { root.icon-tooltip-hidden(); }
+                                            tooltip-shown(icon, title, subtitle, stats, body, x, y, w, h) => { root.icon-tooltip-shown(icon, title, subtitle, stats, body, x, y, w, h); }
+                                            tooltip-hidden(title) => { root.icon-tooltip-hidden(title); }
                                         }
                                         if root.component-lines.length > 0: Collapsible {
                                             title: "COMPONENTES Y VUELTAS A BASE";
@@ -1411,8 +1453,8 @@ export component AppWindow inherits Window {
                                             if root.component-items.length > 0: ItemGroup {
                                                 title: "COMPONENTES";
                                                 items: root.component-items;
-                                                tooltip-shown(title, subtitle, body) => { root.icon-tooltip-shown(title, subtitle, body); }
-                                                tooltip-hidden => { root.icon-tooltip-hidden(); }
+                                                tooltip-shown(icon, title, subtitle, stats, body, x, y, w, h) => { root.icon-tooltip-shown(icon, title, subtitle, stats, body, x, y, w, h); }
+                                                tooltip-hidden(title) => { root.icon-tooltip-hidden(title); }
                                             }
                                             for line in root.component-lines: Caption {
                                                 text: line;
@@ -1422,8 +1464,8 @@ export component AppWindow inherits Window {
                                         if root.rune-items.length > 0: ItemGroup {
                                                 title: "SITUACIONALES · OPCIONES";
                                                 items: root.situational-items;
-                                                tooltip-shown(title, subtitle, body) => { root.icon-tooltip-shown(title, subtitle, body); }
-                                                tooltip-hidden => { root.icon-tooltip-hidden(); }
+                                                tooltip-shown(icon, title, subtitle, stats, body, x, y, w, h) => { root.icon-tooltip-shown(icon, title, subtitle, stats, body, x, y, w, h); }
+                                                tooltip-hidden(title) => { root.icon-tooltip-hidden(title); }
                                             }
                                     }
 
@@ -1455,14 +1497,12 @@ export component AppWindow inherits Window {
                                         }
                                     }
                                 }
-                            }
 
-                            // Raíl derecho: draft y matchups.
-                            ScrollView {
-                                width: 316px;
-                                horizontal-scrollbar-policy: always-off;
+                                // Raíl: draft y matchups.
                                 VerticalLayout {
-                                    width: 298px;
+                                    row: root.narrow ? 1 : 0;
+                                    col: root.narrow ? 0 : 1;
+                                    width: root.narrow ? (root.width - 225px) : 316px;
                                     spacing: 14px;
                                     alignment: start;
 
@@ -2255,35 +2295,103 @@ export component AppWindow inherits Window {
         }
     }
 
-    // Tooltip flotante (v0.15): aparece al pasar el ratón o tocar un
-    // objeto, runa o hechizo de la build. Abajo, lejos de Aplicar.
+    // Ocultado con retardo del tooltip: si el ratón entra en otro
+    // icono antes, el shown cancela el pendiente y no parpadea.
+    Timer {
+        interval: 140ms;
+        running: root.tooltip-hide-pending;
+        triggered => {
+            root.tooltip-hide-pending = false;
+            root.tooltip-title = "";
+            root.tooltip-subtitle = "";
+            root.tooltip-stats = "";
+            root.tooltip-body = "";
+        }
+    }
+
+    // Tooltip de verdad (v0.17): tarjeta opaca de ancho fijo
+    // (máx. 340px) y alto según contenido, anclada junto al icono
+    // (debajo si cabe, encima si no) y recortada a los bordes de la
+    // ventana para que nunca se salga ni tape el botón Aplicar.
     if root.tooltip-title != "": Rectangle {
-        width: min(340px, parent.width - 220px);
-        x: 204px;
-        y: parent.height - self.height - 18px;
-        background: #0a1a2ef2;
+        width: min(340px, root.width - 24px);
+        height: tooltip-content.preferred-height;
+        x: clamp(root.tooltip-anchor-x + root.tooltip-anchor-w / 2 - self.width / 2,
+                 12px, root.width - self.width - 12px);
+        y: root.tooltip-anchor-y + root.tooltip-anchor-h + 8px + self.height <= root.height - 12px
+            ? root.tooltip-anchor-y + root.tooltip-anchor-h + 8px
+            : max(12px, root.tooltip-anchor-y - self.height - 8px);
+        background: #0d1d33;
         border-width: 1px;
         border-color: Theme.gold;
-        border-radius: Theme.radius;
-        VerticalLayout {
+        border-radius: 12px;
+        drop-shadow-blur: 18px;
+        drop-shadow-color: #00000099;
+        drop-shadow-offset-y: 4px;
+        clip: true;
+        tooltip-content := VerticalLayout {
+            width: parent.width;
             padding: 14px;
-            spacing: 4px;
+            spacing: 8px;
+            alignment: start;
             HorizontalLayout {
-                spacing: 8px;
-                Text {
-                    text: root.tooltip-title;
-                    color: Theme.gold-soft;
-                    font-size: Theme.fs-subtitle;
-                    font-weight: 800;
-                    overflow: elide;
+                spacing: 10px;
+                alignment: start;
+                Rectangle {
+                    width: 40px;
+                    height: 40px;
+                    border-radius: 9px;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    background: #0a2a3a;
+                    clip: true;
+                    Image {
+                        source: root.tooltip-icon;
+                        width: parent.width;
+                        height: parent.height;
+                        image-fit: cover;
+                    }
+                }
+                VerticalLayout {
+                    spacing: 4px;
+                    alignment: center;
                     horizontal-stretch: 1;
                     min-width: 0px;
+                    Text {
+                        text: root.tooltip-title;
+                        color: Theme.gold-soft;
+                        font-size: Theme.fs-subtitle;
+                        font-weight: 800;
+                        wrap: word-wrap;
+                        min-width: 0px;
+                    }
+                    if root.tooltip-subtitle != "": HorizontalLayout {
+                        alignment: start;
+                        Rectangle {
+                            width: subtitle-text.preferred-width + 16px;
+                            height: 22px;
+                            border-radius: 11px;
+                            background: #0ac8b91f;
+                            border-width: 1px;
+                            border-color: Theme.teal;
+                            subtitle-text := Text {
+                                text: root.tooltip-subtitle;
+                                color: Theme.teal;
+                                font-size: Theme.fs-badge;
+                                font-weight: 700;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
                 }
-                if root.tooltip-subtitle != "": Caption {
-                    text: root.tooltip-subtitle;
-                    color: Theme.teal;
-                    font-weight: 700;
-                }
+            }
+            if root.tooltip-stats != "": Text {
+                text: root.tooltip-stats;
+                color: #7fd8cf;
+                font-size: Theme.fs-body;
+                font-weight: 600;
+                wrap: word-wrap;
             }
             if root.tooltip-body != "": Muted { text: root.tooltip-body; }
         }

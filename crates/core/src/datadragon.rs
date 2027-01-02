@@ -15,6 +15,9 @@ pub(crate) const BASE: &str = "https://ddragon.leagueoflegends.com";
 pub struct Tooltip {
     pub title: String,
     pub subtitle: String,
+    /// Estadísticas en líneas cortas (v0.17), p. ej. «80 de poder
+    /// de habilidad». Vacío si la fuente no las separa.
+    pub stats: Vec<String>,
     pub body: String,
     pub spanish: bool,
 }
@@ -112,18 +115,43 @@ pub fn sanitize_description(raw: &str) -> String {
         .to_string()
 }
 
-/// Descripción breve para tooltip: primera frase útil, recortada.
+/// Descripción para tooltip (v0.17): completa, sin el recorte
+/// agresivo de la v0.15; solo un tope amplio para descripciones
+/// desmesuradas, cortando por frase.
 fn brief_description(raw: &str) -> String {
     let clean = sanitize_description(raw);
-    const MAX: usize = 320;
+    const MAX: usize = 1200;
     if clean.chars().count() <= MAX {
         return clean;
     }
     let cut: String = clean.chars().take(MAX).collect();
     match cut.rfind(". ") {
-        Some(at) if at > 120 => cut[..=at].to_string(),
+        Some(at) if at > 400 => cut[..=at].to_string(),
         _ => format!("{}…", cut.trim_end()),
     }
+}
+
+/// Extrae las estadísticas de `<stats>…</stats>` como líneas cortas
+/// y devuelve la descripción sin ese bloque (v0.17).
+fn split_item_stats(description: &str) -> (Vec<String>, String) {
+    let Some(start) = description.find("<stats>") else {
+        return (Vec::new(), description.to_string());
+    };
+    let Some(end_rel) = description[start..].find("</stats>") else {
+        return (Vec::new(), description.to_string());
+    };
+    let inner = &description[start + "<stats>".len()..start + end_rel];
+    let stats: Vec<String> = inner
+        .split("<br>")
+        .map(sanitize_description)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let rest = format!(
+        "{}{}",
+        &description[..start],
+        &description[start + end_rel + "</stats>".len()..]
+    );
+    (stats, rest)
 }
 /// Fragmentos de estadística: no vienen en runesReforged.json.
 pub const STAT_SHARD_IDS: [i64; 9] = [5001, 5002, 5003, 5005, 5007, 5008, 5010, 5011, 5013];
@@ -225,6 +253,12 @@ pub struct DataDragon {
     item_tooltips: HashMap<i64, Tooltip>,
     rune_tooltips: HashMap<i64, Tooltip>,
     spell_tooltips: HashMap<i64, Tooltip>,
+    /// Nombres en español para mostrar en la build (v0.17), desde
+    /// es_ES. Los mapas de resolución siguen en inglés (OP.GG).
+    item_names_es: HashMap<i64, String>,
+    rune_names_es: HashMap<i64, String>,
+    style_names_es: HashMap<i64, String>,
+    spell_names_es: HashMap<i64, String>,
 }
 
 fn alias(normalized: &str) -> &str {
@@ -251,14 +285,16 @@ fn item_tooltip(id: i64, name: &str, item: &Value, spanish: bool) -> Tooltip {
         .get("plaintext")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let body = if description.trim().is_empty() {
+    let (stats, rest) = split_item_stats(description);
+    let body = if rest.trim().is_empty() || sanitize_description(&rest).is_empty() {
         brief_description(plaintext)
     } else {
-        brief_description(description)
+        brief_description(&rest)
     };
     let _ = id;
     Tooltip {
         title: name.to_string(),
+        stats,
         subtitle: if total > 0 {
             format!("{total} de oro")
         } else {
@@ -279,6 +315,7 @@ fn rune_tooltip(name: &str, style_name: &str, perk: &Value, spanish: bool) -> To
         .unwrap_or_default();
     Tooltip {
         title: name.to_string(),
+        stats: Vec::new(),
         subtitle: style_name.to_string(),
         body: brief_description(raw),
         spanish,
@@ -293,6 +330,7 @@ fn spell_tooltip(name: &str, spell: &Value, spanish: bool) -> Tooltip {
         .unwrap_or_default();
     Tooltip {
         title: name.to_string(),
+        stats: Vec::new(),
         subtitle: if cooldown.is_empty() {
             String::new()
         } else if spanish {
@@ -336,6 +374,7 @@ fn shard_tooltip(id: i64) -> Option<Tooltip> {
     };
     Some(Tooltip {
         title: title.to_string(),
+        stats: Vec::new(),
         subtitle: "Fragmento".to_string(),
         body: body.to_string(),
         spanish: true,
@@ -611,8 +650,9 @@ impl DataDragon {
                     id_str.parse::<i64>(),
                     item.get("name").and_then(Value::as_str),
                 ) {
+                    self.item_names_es.insert(id, name.to_string());
                     let tooltip = item_tooltip(id, name, item, true);
-                    if !tooltip.body.is_empty() {
+                    if !tooltip.body.is_empty() || !tooltip.stats.is_empty() {
                         self.item_tooltips.insert(id, tooltip);
                     }
                 }
@@ -621,6 +661,11 @@ impl DataDragon {
         if let Some(styles) = runes.as_array() {
             for style in styles {
                 let style_name = style.get("name").and_then(Value::as_str).unwrap_or("");
+                if let Some(style_id) = style.get("id").and_then(Value::as_i64) {
+                    if !style_name.is_empty() {
+                        self.style_names_es.insert(style_id, style_name.to_string());
+                    }
+                }
                 if let Some(slots) = style.get("slots").and_then(Value::as_array) {
                     for slot in slots {
                         if let Some(perks) = slot.get("runes").and_then(Value::as_array) {
@@ -629,6 +674,7 @@ impl DataDragon {
                                     perk.get("id").and_then(Value::as_i64),
                                     perk.get("name").and_then(Value::as_str),
                                 ) {
+                                    self.rune_names_es.insert(id, name.to_string());
                                     let tooltip = rune_tooltip(name, style_name, perk, true);
                                     if !tooltip.body.is_empty() {
                                         self.rune_tooltips.insert(id, tooltip);
@@ -648,6 +694,7 @@ impl DataDragon {
                     .and_then(|v| v.parse::<i64>().ok());
                 let name = spell.get("name").and_then(Value::as_str).unwrap_or(key);
                 if let Some(id) = id {
+                    self.spell_names_es.insert(id, name.to_string());
                     let tooltip = spell_tooltip(name, spell, true);
                     if !tooltip.body.is_empty() {
                         self.spell_tooltips.insert(id, tooltip);
@@ -726,6 +773,36 @@ impl DataDragon {
 
     pub fn spell_name(&self, id: i64) -> Option<&str> {
         self.spells.get(&id).map(|s| s.name.as_str())
+    }
+
+    /// Nombre para mostrar en la UI: es_ES si Data Dragon lo dio,
+    /// si no el inglés (v0.17).
+    pub fn item_name_display(&self, id: i64) -> Option<&str> {
+        self.item_names_es
+            .get(&id)
+            .map(String::as_str)
+            .or_else(|| self.item_name(id))
+    }
+
+    pub fn rune_name_display(&self, id: i64) -> Option<&str> {
+        self.rune_names_es
+            .get(&id)
+            .map(String::as_str)
+            .or_else(|| self.rune_name(id))
+    }
+
+    pub fn style_name_display(&self, id: i64) -> Option<&str> {
+        self.style_names_es
+            .get(&id)
+            .map(String::as_str)
+            .or_else(|| self.style_name(id))
+    }
+
+    pub fn spell_name_display(&self, id: i64) -> Option<&str> {
+        self.spell_names_es
+            .get(&id)
+            .map(String::as_str)
+            .or_else(|| self.spell_name(id))
     }
 
     pub fn style_of_rune(&self, rune_id: i64) -> Option<i64> {
@@ -980,7 +1057,8 @@ mod tests {
         // Sin es_ES: inglés, etiquetado como no español.
         let item = dd.item_tooltip(6655).unwrap();
         assert_eq!(item.subtitle, "2850 de oro");
-        assert!(item.body.contains("80 Ability Power"));
+        assert_eq!(item.stats, vec!["80 Ability Power".to_string()]);
+        assert_eq!(item.body, "Echoes.");
         assert!(!item.spanish);
         assert_eq!(dd.spell_tooltip(4).unwrap().subtitle, "Cooldown: 300 s");
         // Fragmento: tooltip propio en español.
@@ -1006,6 +1084,12 @@ mod tests {
         assert_eq!(item.title, "Compañero de Luden");
         assert!(item.spanish);
         assert_eq!(dd.rune_tooltip(8214).unwrap().subtitle, "Brujería");
+        // Nombres para mostrar en español, con respaldo en inglés.
+        assert_eq!(dd.item_name_display(6655), Some("Compañero de Luden"));
+        assert_eq!(dd.rune_name_display(8214), Some("Invocar a Aery"));
+        assert_eq!(dd.style_name_display(8200), Some("Brujería"));
+        assert_eq!(dd.spell_name_display(4), Some("Destello"));
+        assert_eq!(dd.item_name_display(999999), None);
         assert_eq!(dd.spell_tooltip(4).unwrap().title, "Destello");
         assert!(dd.item_tooltip(999999).is_none());
     }

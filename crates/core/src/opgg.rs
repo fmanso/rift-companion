@@ -196,27 +196,59 @@ impl OpggClient {
         mode: RankedMode,
         dd: &DataDragon,
     ) -> CoreResult<Recommendation> {
+        self.champion_analysis_tier(champion, role, mode, None, dd)
+            .await
+    }
+
+    /// Análisis filtrado por tier (v0.17): `tier=Some("challenger")`
+    /// pide la build de Challenger; `None` omite el parámetro y
+    /// OP.GG agrega todos los tiers (la principal). Si el schema de
+    /// la herramienta declara un enum de tiers sin el pedido, error
+    /// claro en vez de pedir otro tier en silencio.
+    pub async fn champion_analysis_tier(
+        &mut self,
+        champion: &ChampionRef,
+        role: Role,
+        mode: RankedMode,
+        tier: Option<&str>,
+        dd: &DataDragon,
+    ) -> CoreResult<Recommendation> {
         self.ensure_initialized().await?;
         let schema = self.champion_tool_schema().await;
         let position = pick_enum(&schema, "position", role.opgg_candidates());
         // Solo Rankeds: 420 -> "ranked", 440 -> "flex". Nunca otro modo.
         let game_mode = pick_enum(&schema, "game_mode", &[mode.opgg_game_mode()]);
         let lang = pick_enum(&schema, "lang", &["en_US", "en", "es_ES", "es"]);
+        let tier = match tier {
+            Some(wanted) => Some(pick_enum_exact(&schema, "tier", wanted).ok_or_else(|| {
+                CoreError::msg(format!(
+                    "OP.GG MCP ya no acepta el tier «{wanted}» en el análisis de campeón"
+                ))
+            })?),
+            None => None,
+        };
 
+        let mut arguments = json!({
+            "champion": champion.name,
+            "position": position,
+            "game_mode": game_mode,
+            "lang": lang,
+            "desired_output_fields": ["data"],
+            "client_app": "Rift Companion 0.17",
+            "user_intent": "Show the recommended build for the champion and role selected in champion select"
+        });
+        if let Some(tier) = &tier {
+            arguments["tier"] = json!(tier);
+            arguments["user_intent"] = json!(
+                "Show the Challenger build for the champion and role as an alternative to try"
+            );
+        }
         let result = self
             .rpc(
                 "tools/call",
                 json!({
                     "name": "lol_get_champion_analysis",
-                    "arguments": {
-                        "champion": champion.name,
-                        "position": position,
-                        "game_mode": game_mode,
-                        "lang": lang,
-                        "desired_output_fields": ["data"],
-                        "client_app": "Rift Companion 0.9",
-                        "user_intent": "Show the recommended build for the champion and role selected in champion select"
-                    }
+                    "arguments": arguments
                 }),
             )
             .await?;
@@ -293,6 +325,26 @@ fn pick_enum(schema: &Option<Value>, property: &str, candidates: &[&str]) -> Str
         }
     }
     candidates[0].to_string()
+}
+
+/// Como `pick_enum` pero sin sustituciones: si el schema declara un
+/// enum y el valor pedido no está, `None`. Sin schema o sin enum, el
+/// valor tal cual (la documentación del MCP lo respalda).
+fn pick_enum_exact(schema: &Option<Value>, property: &str, wanted: &str) -> Option<String> {
+    let values = schema
+        .as_ref()
+        .and_then(|s| s.get("properties"))
+        .and_then(|p| p.get(property))
+        .and_then(|p| p.get("enum"))
+        .and_then(Value::as_array);
+    match values {
+        Some(values) => values
+            .iter()
+            .filter_map(Value::as_str)
+            .find(|allowed| normalize_name(allowed) == normalize_name(wanted))
+            .map(str::to_string),
+        None => Some(wanted.to_string()),
+    }
 }
 
 /// Parsea el cuerpo de una respuesta MCP: JSON directo o flujo SSE.
@@ -829,6 +881,8 @@ fn extract_known_shape(payload: &Value, dd: &DataDragon, found: &mut Found) {
                     rune_ids: seq,
                     core_item_ids: Vec::new(),
                     item_id: None,
+                    slot: None,
+                    principal_adjusted_win_rate: None,
                 });
             }
         }
@@ -887,6 +941,8 @@ fn extract_known_shape(payload: &Value, dd: &DataDragon, found: &mut Found) {
                     rune_ids: Vec::new(),
                     core_item_ids: ids,
                     item_id: None,
+                    slot: None,
+                    principal_adjusted_win_rate: None,
                 });
             }
         }
@@ -896,22 +952,76 @@ fn extract_known_shape(payload: &Value, dd: &DataDragon, found: &mut Found) {
     if !boots.is_empty() {
         found.boots_items = boots;
     }
-    // Opciones situacionales: la primera opción de cada hueco tardío.
+    // Huecos tardíos (v0.17): `fourth_items`, `fifth_items`,
+    // `sixth_items` y `last_items` vienen como listas reales de
+    // opciones con ids/play/win/pick_rate (verificado contra el MCP
+    // el 2027-01-02: p. ej. cuarto objeto con tres opciones). La
+    // opción principal de cada hueco (mayor pick) alimenta los
+    // situacionales; las demás quedan como candidatas off-meta con
+    // su hueco y el winrate ajustado de la principal comparable,
+    // para que la Experimental funcione también en manual.
     let mut situational: Vec<i64> = Vec::new();
-    for slot in ["fourth_items", "fifth_items", "sixth_items", "last_items"] {
-        if let Some(first) = data
-            .get(slot)
-            .and_then(Value::as_array)
-            .and_then(|a| a.first())
-        {
-            for id in ids_of(first.get("ids")) {
-                if !situational.contains(&id)
-                    && !found.core_items.contains(&id)
-                    && !found.boots_items.contains(&id)
-                {
-                    situational.push(id);
-                }
+    for (slot_key, slot, slot_label) in [
+        ("fourth_items", Some(4u8), "cuarto objeto"),
+        ("fifth_items", Some(5u8), "quinto objeto"),
+        ("sixth_items", Some(6u8), "sexto objeto"),
+        // `last_items`: frecuencia en la build final, sin hueco fijo;
+        // la candidata entra como objeto final (sin slot).
+        ("last_items", None, "objeto final"),
+    ] {
+        let entries = opgg_entries(data.get(slot_key));
+        let Some(principal) = opgg_principal(&entries) else {
+            continue;
+        };
+        for id in ids_of(principal.get("ids")) {
+            if dd.is_item(id)
+                && !situational.contains(&id)
+                && !found.core_items.contains(&id)
+                && !found.boots_items.contains(&id)
+            {
+                situational.push(id);
             }
+        }
+        let principal_pick = opgg_pick_rate(principal);
+        let principal_adjusted = opgg_entry_win_rate(principal).map(|rate| {
+            let play = opgg_play(principal) as f64;
+            (rate * play + 25.0) / (play + 50.0)
+        });
+        for entry in &entries {
+            if std::ptr::eq(*entry, principal) {
+                continue;
+            }
+            let ids: Vec<i64> = ids_of(entry.get("ids"))
+                .into_iter()
+                .filter(|id| dd.is_item(*id) && !crate::model::is_boots(*id))
+                .collect();
+            let (Some(win_rate), play) = (opgg_entry_win_rate(entry), opgg_play(entry)) else {
+                continue;
+            };
+            // Una candidata por hueco y objeto: si la entrada trae
+            // varios IDs se queda el primero (las listas reales
+            // traen uno por opción).
+            let Some(item) = ids.first().copied() else {
+                continue;
+            };
+            if play == 0 || found.core_items.contains(&item) {
+                continue;
+            }
+            found.off_meta_candidates.push(OffMetaCandidate {
+                source: RecommendationSource::Opgg,
+                detail: format!("{slot_label} poco jugado en OP.GG"),
+                pick_rate: opgg_pick_rate(entry),
+                principal_pick_rate: principal_pick,
+                sample_size: play,
+                win_rate,
+                primary_style_id: None,
+                sub_style_id: None,
+                rune_ids: Vec::new(),
+                core_item_ids: Vec::new(),
+                item_id: Some(item),
+                slot,
+                principal_adjusted_win_rate: principal_adjusted,
+            });
         }
     }
     if !situational.is_empty() {
@@ -1185,7 +1295,10 @@ mod tests {
                 "1056": {"name": "Doran's Ring"},
                 "6655": {"name": "Luden's Companion"},
                 "3020": {"name": "Sorcerer's Shoes"},
-                "3089": {"name": "Rabadon's Deathcap"}
+                "3089": {"name": "Rabadon's Deathcap"},
+                "3065": {"name": "Spirit Visage"},
+                "3075": {"name": "Thornmail"},
+                "3157": {"name": "Zhonya's Hourglass"}
             }}),
             &json!([
                 {"id": 8200, "name": "Sorcery", "icon": "a.png", "slots": [{"runes": [
@@ -1369,6 +1482,62 @@ mod tests {
         assert_eq!(core.core_item_ids, vec![3089]);
         assert_eq!(core.sample_size, 2000);
         assert_eq!(core.pick_rate, Some(0.08));
+    }
+
+    #[test]
+    fn parses_slot_alternatives_as_off_meta_candidates() {
+        // Forma real verificada (2027-01-02): fourth_items y
+        // fifth_items son listas de opciones con ids/play/win/
+        // pick_rate. La principal de cada hueco va a situacionales;
+        // las demás quedan como candidatas con hueco y el winrate
+        // ajustado de la principal comparable.
+        let dd = dd_fixture();
+        let champion = ChampionRef {
+            id: 103,
+            key: "Ahri".into(),
+            name: "Ahri".into(),
+        };
+        let payload = json!({
+            "data": {
+                "summary": {"average_stats": {"play": 50000, "win_rate": 0.51}},
+                "runes": {"primary_page_id": 8200, "secondary_page_id": 8300,
+                     "primary_rune_ids": [8214, 8226, 8210, 8237],
+                     "secondary_rune_ids": [8347, 8304],
+                     "stat_mod_ids": [5005, 5008, 5001],
+                     "play": 25000, "win": 12750, "pick_rate": 0.5},
+                "core_items": {"ids": [6655], "play": 20000, "win": 10200, "pick_rate": 0.4},
+                "boots": {"ids": [3020], "play": 30000, "win": 15300, "pick_rate": 0.6},
+                "starter_items": {"ids": [1056], "play": 40000, "win": 20400, "pick_rate": 0.8},
+                "summoner_spells": {"ids": [4, 12], "play": 45000, "win": 22950, "pick_rate": 0.9},
+                "fourth_items": [
+                    {"ids": [3065], "play": 4897, "win": 2810, "pick_rate": 0.26},
+                    {"ids": [3089], "play": 2000, "win": 1200, "pick_rate": 0.08}
+                ],
+                "fifth_items": [
+                    {"ids": [3075], "play": 3106, "win": 1660, "pick_rate": 0.16},
+                    {"ids": [3157], "play": 1500, "win": 840, "pick_rate": 0.07}
+                ]
+            }
+        });
+        let rec = map_opgg_recommendation(&payload, &champion, Role::Mid, &dd).unwrap();
+        // Principales de hueco a situacionales; alternativas no.
+        assert_eq!(rec.situational_item_ids, vec![3065, 3075]);
+        assert_eq!(rec.off_meta_candidates.len(), 2);
+        let fourth = &rec.off_meta_candidates[0];
+        assert_eq!(fourth.item_id, Some(3089));
+        assert_eq!(fourth.slot, Some(4));
+        assert_eq!(fourth.pick_rate, Some(0.08));
+        assert_eq!(fourth.principal_pick_rate, Some(0.26));
+        assert_eq!(fourth.sample_size, 2000);
+        assert!((fourth.win_rate - 0.60).abs() < 0.001);
+        // Ajustado de la principal del hueco: 2810/4897 con prior 50.
+        let principal_adj = fourth.principal_adjusted_win_rate.unwrap();
+        assert!((principal_adj - 0.573).abs() < 0.002, "{principal_adj}");
+        assert!(fourth.detail.contains("cuarto objeto"));
+        let fifth = &rec.off_meta_candidates[1];
+        assert_eq!(fifth.item_id, Some(3157));
+        assert_eq!(fifth.slot, Some(5));
+        assert!(fifth.detail.contains("quinto objeto"));
     }
 
     #[test]

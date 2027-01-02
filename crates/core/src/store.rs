@@ -267,6 +267,8 @@ impl ChampionAggregate {
                     rune_ids: candidate.value.rune_ids.clone(),
                     core_item_ids: Vec::new(),
                     item_id: None,
+                    slot: None,
+                    principal_adjusted_win_rate: None,
                 });
             }
             let principal_item_quota = by_frequency.first().map(|item| item.games as f64 / total);
@@ -300,6 +302,8 @@ impl ChampionAggregate {
                     rune_ids: Vec::new(),
                     core_item_ids: Vec::new(),
                     item_id: Some(candidate.value),
+                    slot: None,
+                    principal_adjusted_win_rate: None,
                 });
             }
         }

@@ -30,29 +30,55 @@ impl RecommendationCache {
         Self { dir, ttl_secs }
     }
 
-    fn path(&self, champion_id: i64, role: Role, mode: RankedMode) -> PathBuf {
-        self.dir.join(format!(
-            "rec-{champion_id}-{}-{}.json",
-            role.slug(),
-            mode.slug()
-        ))
+    /// Caché separada por tier (v0.17): la build Challenger no pisa
+    /// ni se confunde con la principal de todos los tiers.
+    fn path_tier(
+        &self,
+        champion_id: i64,
+        role: Role,
+        mode: RankedMode,
+        tier: Option<&str>,
+    ) -> PathBuf {
+        match tier {
+            Some(tier) => self.dir.join(format!(
+                "rec-{champion_id}-{}-{}-{tier}.json",
+                role.slug(),
+                mode.slug()
+            )),
+            None => self.dir.join(format!(
+                "rec-{champion_id}-{}-{}.json",
+                role.slug(),
+                mode.slug()
+            )),
+        }
     }
 
     pub fn put(&self, rec: &Recommendation) -> CoreResult<()> {
+        self.put_tier(rec, None)
+    }
+
+    pub fn put_tier(&self, rec: &Recommendation, tier: Option<&str>) -> CoreResult<()> {
         std::fs::create_dir_all(&self.dir)?;
         let entry = CacheEntry {
             fetched_at_unix: rec.fetched_at_unix,
             recommendation: rec.clone(),
         };
         std::fs::write(
-            self.path(rec.champion_id, rec.role, rec.mode),
+            self.path_tier(rec.champion_id, rec.role, rec.mode, tier),
             serde_json::to_string(&entry)?,
         )?;
         Ok(())
     }
 
-    fn read(&self, champion_id: i64, role: Role, mode: RankedMode) -> Option<CacheEntry> {
-        let content = std::fs::read_to_string(self.path(champion_id, role, mode)).ok()?;
+    fn read_tier(
+        &self,
+        champion_id: i64,
+        role: Role,
+        mode: RankedMode,
+        tier: Option<&str>,
+    ) -> Option<CacheEntry> {
+        let content =
+            std::fs::read_to_string(self.path_tier(champion_id, role, mode, tier)).ok()?;
         serde_json::from_str(&content).ok()
     }
 
@@ -67,7 +93,17 @@ impl RecommendationCache {
         role: Role,
         mode: RankedMode,
     ) -> Option<Recommendation> {
-        let entry = self.read(champion_id, role, mode)?;
+        self.get_fresh_tier(champion_id, role, mode, None)
+    }
+
+    pub fn get_fresh_tier(
+        &self,
+        champion_id: i64,
+        role: Role,
+        mode: RankedMode,
+        tier: Option<&str>,
+    ) -> Option<Recommendation> {
+        let entry = self.read_tier(champion_id, role, mode, tier)?;
         if self.is_fresh(entry.fetched_at_unix, now_unix()) {
             let mut rec = entry.recommendation;
             rec.source = RecommendationSource::Cache;
@@ -85,7 +121,17 @@ impl RecommendationCache {
         role: Role,
         mode: RankedMode,
     ) -> Option<Recommendation> {
-        let entry = self.read(champion_id, role, mode)?;
+        self.get_any_tier(champion_id, role, mode, None)
+    }
+
+    pub fn get_any_tier(
+        &self,
+        champion_id: i64,
+        role: Role,
+        mode: RankedMode,
+        tier: Option<&str>,
+    ) -> Option<Recommendation> {
+        let entry = self.read_tier(champion_id, role, mode, tier)?;
         let mut rec = entry.recommendation;
         rec.source = if self.is_fresh(entry.fetched_at_unix, now_unix()) {
             RecommendationSource::Cache
@@ -171,6 +217,39 @@ mod tests {
         assert!(cache.get_fresh(103, Role::Mid, RankedMode::Flex).is_none());
         assert!(cache.get_any(103, Role::Mid, RankedMode::Flex).is_none());
 
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn tier_cache_is_separate_from_principal() {
+        // La build Challenger (v0.17) no pisa la principal ni se
+        // sirve en su lugar, y viceversa.
+        let dir = std::env::temp_dir().join(format!("rift-cache-tier-{}", std::process::id()));
+        let cache = RecommendationCache::with_ttl(dir.clone(), 3600);
+        let now = now_unix();
+        let mut principal = sample(now);
+        principal.core_item_ids = vec![6655];
+        let mut challenger = sample(now);
+        challenger.core_item_ids = vec![3089];
+        cache.put(&principal).unwrap();
+        cache.put_tier(&challenger, Some("challenger")).unwrap();
+        assert_eq!(
+            cache
+                .get_fresh(103, Role::Mid, RankedMode::SoloDuo)
+                .unwrap()
+                .core_item_ids,
+            vec![6655]
+        );
+        assert_eq!(
+            cache
+                .get_fresh_tier(103, Role::Mid, RankedMode::SoloDuo, Some("challenger"))
+                .unwrap()
+                .core_item_ids,
+            vec![3089]
+        );
+        assert!(cache
+            .get_any_tier(103, Role::Mid, RankedMode::Flex, Some("challenger"))
+            .is_none());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

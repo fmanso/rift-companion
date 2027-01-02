@@ -418,6 +418,12 @@ fn icon_items(payloads: &[IconPayload]) -> ModelRc<IconItem> {
                         .unwrap_or_default()
                         .as_str(),
                 ),
+                tooltip_stats: SharedString::from(
+                    tooltip
+                        .map(|t| t.stats.join("\n"))
+                        .unwrap_or_default()
+                        .as_str(),
+                ),
                 tooltip_body: SharedString::from(
                     tooltip.map(|t| t.body.as_str()).unwrap_or_default(),
                 ),
@@ -476,16 +482,16 @@ async fn build_payload(
     let mut runes = Vec::new();
     for (index, id) in rec.rune_ids.iter().enumerate() {
         let label = dd
-            .rune_name(*id)
+            .rune_name_display(*id)
             .map(str::to_string)
             .unwrap_or_else(|| shard_label(*id).to_string());
         let label = if index == 0 {
-            match dd.style_name(rec.primary_style_id) {
+            match dd.style_name_display(rec.primary_style_id) {
                 Some(style) => format!("{style}: {label}"),
                 None => label,
             }
         } else if index == 4 {
-            match dd.style_name(rec.sub_style_id) {
+            match dd.style_name_display(rec.sub_style_id) {
                 Some(style) => format!("{style}: {label}"),
                 None => label,
             }
@@ -506,7 +512,7 @@ async fn build_payload(
 
     let mut spells = Vec::new();
     for id in &rec.spell_ids {
-        let label = dd.spell_name(*id).unwrap_or("Hechizo").to_string();
+        let label = dd.spell_name_display(*id).unwrap_or("Hechizo").to_string();
         spells.push(
             icon_payload_with_tooltip(
                 cache_dir,
@@ -529,7 +535,7 @@ async fn build_payload(
     ] {
         let mut payloads = Vec::new();
         for id in ids {
-            let label = dd.item_name(*id).unwrap_or("Objeto").to_string();
+            let label = dd.item_name_display(*id).unwrap_or("Objeto").to_string();
             payloads.push(
                 icon_payload_with_tooltip(
                     cache_dir,
@@ -555,7 +561,7 @@ async fn build_payload(
     // componentes desde Data Dragon, escenarios de vuelta a base.
     let route = component_route(rec, |id| dd.item_info(id));
     let component_lines = route.lines_es(|id| {
-        dd.item_name(id)
+        dd.item_name_display(id)
             .map(str::to_string)
             .unwrap_or_else(|| format!("Objeto {id}"))
     });
@@ -563,7 +569,7 @@ async fn build_payload(
     for step in &route.components {
         let label = format!(
             "{} · {} g",
-            dd.item_name(step.item_id).unwrap_or("Objeto"),
+            dd.item_name_display(step.item_id).unwrap_or("Objeto"),
             step.gold_total
         );
         components.push(
@@ -742,7 +748,7 @@ fn contrast_summary(rec: &Recommendation, dd: &DataDragon) -> String {
     let core_names: Vec<String> = rec
         .purchase_sequence()
         .iter()
-        .map(|id| dd.item_name(*id).unwrap_or("Objeto").to_string())
+        .map(|id| dd.item_name_display(*id).unwrap_or("Objeto").to_string())
         .collect();
     format!(
         "Contraste {source} · parche {} · n={} · winrate {} · compra: {}",
@@ -889,12 +895,12 @@ fn paint_matchup(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
         opgg_counter.as_ref(),
         personal,
         |id| {
-            dd.rune_name(id)
+            dd.rune_name_display(id)
                 .map(str::to_string)
                 .unwrap_or_else(|| shard_label(id).to_string())
         },
         |id| {
-            dd.item_name(id)
+            dd.item_name_display(id)
                 .map(str::to_string)
                 .unwrap_or_else(|| format!("Objeto {id}"))
         },
@@ -982,7 +988,7 @@ fn rebuild_variants(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
                 .map(|c| c.name.clone())
                 .unwrap_or_else(|| format!("Campeón {id}"))
         },
-        |id| dd.item_name(id).unwrap_or("Objeto").to_string(),
+        |id| dd.item_name_display(id).unwrap_or("Objeto").to_string(),
         |id| dd.is_item(id),
     );
     let selected_id = match (user_chose, previous_selected) {
@@ -3589,7 +3595,7 @@ fn fetch_postgame(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
                 let owned: Vec<String> = summary
                     .item_ids
                     .iter()
-                    .map(|id| dd.item_name(*id).unwrap_or("Objeto").to_string())
+                    .map(|id| dd.item_name_display(*id).unwrap_or("Objeto").to_string())
                     .collect();
                 let sequence = rec.purchase_sequence();
                 let matched = sequence
@@ -4825,26 +4831,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             paint_patch_notes(&ctx, &weak);
         });
     }
-    {
-        let weak = ui.as_weak();
-        ui.on_icon_tooltip_shown(move |title, subtitle, body| {
-            let _ = weak.upgrade_in_event_loop(move |ui| {
-                ui.set_tooltip_title(title);
-                ui.set_tooltip_subtitle(subtitle);
-                ui.set_tooltip_body(body);
-            });
-        });
-    }
-    {
-        let weak = ui.as_weak();
-        ui.on_icon_tooltip_hidden(move || {
-            let _ = weak.upgrade_in_event_loop(move |ui| {
-                ui.set_tooltip_title(SharedString::default());
-                ui.set_tooltip_subtitle(SharedString::default());
-                ui.set_tooltip_body(SharedString::default());
-            });
-        });
-    }
+    // El tooltip (v0.17) se posiciona y oculta en el propio markup
+    // Slint: ancla junto al icono y retardo anti-parpadeo.
     {
         let ctx = ctx.clone();
         let weak = ui.as_weak();

@@ -13,6 +13,9 @@ use tokio::sync::Mutex;
 /// Muestra local mínima para que el colector mande sobre OP.GG.
 pub const LOCAL_MAIN_MIN_SAMPLE: u64 = 500;
 
+/// Tier de OP.GG para la variante Challenger (v0.17).
+pub const CHALLENGER_TIER: &str = "challenger";
+
 /// Recomendación principal y, si existe, la de la otra fuente como
 /// contraste etiquetado. Nunca se promedian fuentes: cada una conserva
 /// su parche y su tamaño de muestra.
@@ -24,6 +27,10 @@ pub struct RecommendationBundle {
     /// una página con muestra suficiente. La cualificación final
     /// (distinta y mejor que la principal) la decide `variants`.
     pub winrate_alternative: Option<Recommendation>,
+    /// Build de Challenger de OP.GG (v0.17), si OP.GG la devuelve
+    /// para este campeón/rol/modo. La cualificación (difiere de la
+    /// principal, muestra mínima) la decide `variants`.
+    pub challenger: Option<Recommendation>,
     /// Por qué manda la principal (regla de tamaño de muestra).
     pub decision_note: String,
 }
@@ -60,6 +67,7 @@ pub fn choose_bundle(
                     main: with_note(local, &note),
                     contrast: Some(opgg),
                     winrate_alternative: None,
+                    challenger: None,
                     decision_note: note,
                 })
             } else {
@@ -71,6 +79,7 @@ pub fn choose_bundle(
                     main: with_note(opgg, &note),
                     contrast: Some(local),
                     winrate_alternative: None,
+                    challenger: None,
                     decision_note: note,
                 })
             }
@@ -84,6 +93,7 @@ pub fn choose_bundle(
                 main: with_note(local, &note),
                 contrast: None,
                 winrate_alternative: None,
+                challenger: None,
                 decision_note: note,
             })
         }
@@ -91,6 +101,7 @@ pub fn choose_bundle(
             main: opgg,
             contrast: None,
             winrate_alternative: None,
+            challenger: None,
             decision_note: "Sin muestra local todavía: manda OP.GG. Pon en marcha el \
                             colector para construir tu propia muestra."
                 .to_string(),
@@ -257,6 +268,11 @@ impl CompositeProvider {
             .filter(|rec| self.dd.validate(rec).is_ok());
         let mut bundle = choose_bundle(local, opgg)?;
         bundle.winrate_alternative = self.local_winrate_alternative(champion, role, mode);
+        // Challenger solo desde caché fresca: sin red en el draft.
+        bundle.challenger = self
+            .cache
+            .get_fresh_tier(champion.id, role, mode, Some(CHALLENGER_TIER))
+            .filter(|rec| self.dd.validate(rec).is_ok());
         Some(bundle)
     }
 
@@ -330,6 +346,43 @@ impl CompositeProvider {
             }
         }
     }
+
+    /// Build Challenger de OP.GG (v0.17): caché por tier con el
+    /// mismo TTL que la principal, una sola petición cuando se pide
+    /// recomendación (nunca en cada poll: la caché fresca manda).
+    /// Sin datos Challenger o con OP.GG caído devuelve `None` y la
+    /// variante simplemente no aparece; jamás un preset disfrazado.
+    async fn challenger_recommendation(
+        &self,
+        champion: &ChampionRef,
+        role: Role,
+        mode: RankedMode,
+    ) -> Option<Recommendation> {
+        if let Some(cached) =
+            self.cache
+                .get_fresh_tier(champion.id, role, mode, Some(CHALLENGER_TIER))
+        {
+            if self.dd.validate(&cached).is_ok() {
+                return Some(cached);
+            }
+        }
+        let live = {
+            let mut client = self.opgg.lock().await;
+            client
+                .champion_analysis_tier(champion, role, mode, Some(CHALLENGER_TIER), &self.dd)
+                .await
+        };
+        match live {
+            Ok(rec) => {
+                let _ = self.cache.put_tier(&rec, Some(CHALLENGER_TIER));
+                Some(rec)
+            }
+            Err(_) => self
+                .cache
+                .get_any_tier(champion.id, role, mode, Some(CHALLENGER_TIER))
+                .filter(|rec| self.dd.validate(rec).is_ok()),
+        }
+    }
 }
 
 impl RecommendationProvider for CompositeProvider {
@@ -351,9 +404,19 @@ impl RecommendationProvider for CompositeProvider {
                 None
             }
         };
+        let opgg_is_preset = matches!(
+            opgg.as_ref().map(|rec| rec.source),
+            Some(crate::model::RecommendationSource::Preset)
+        );
         let mut bundle = choose_bundle(local, opgg)
             .ok_or_else(|| CoreError::msg(format!("sin recomendación para {}", champion.name)))?;
         bundle.winrate_alternative = self.local_winrate_alternative(champion, role, mode);
+        // Challenger: segunda petición solo si OP.GG respondió de
+        // verdad (si cayó a preset, no se insiste) y la principal no
+        // es ya de ese tier (nunca lo es: la principal agrega todos).
+        if !opgg_is_preset {
+            bundle.challenger = self.challenger_recommendation(champion, role, mode).await;
+        }
         Ok(bundle)
     }
 }

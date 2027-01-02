@@ -303,6 +303,17 @@ pub struct OffMetaCandidate {
     /// Objeto final alternativo suelto (colector local).
     #[serde(default)]
     pub item_id: Option<i64>,
+    /// Hueco de compra que ocupa la alternativa (v0.17): 4 = cuarto
+    /// objeto, 5 = quinto, etc., cuando viene de las listas por hueco
+    /// de OP.GG (`fourth_items`, `fifth_items`…). `None` = sin hueco
+    /// concreto (runas, núcleo o colector local).
+    #[serde(default)]
+    pub slot: Option<u8>,
+    /// Winrate ajustado de la opción principal comparable (la del
+    /// mismo hueco), si la fuente lo da: la candidata debe igualarlo
+    /// o superarlo, no solo el winrate global del campeón.
+    #[serde(default)]
+    pub principal_adjusted_win_rate: Option<f64>,
 }
 
 impl OffMetaCandidate {
