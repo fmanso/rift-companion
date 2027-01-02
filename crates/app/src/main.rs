@@ -2,6 +2,9 @@
 
 use rift_core::backup::{apply_pending_restore, export_backup, stage_restore};
 use rift_core::cache::RecommendationCache;
+use rift_core::coachless::{
+    coachless_data_cached, should_fetch_coachless, CoachlessCache, CoachlessClient,
+};
 use rift_core::collector::{neighboring_brackets, Collector, CollectorConfig, CollectorProgress};
 use rift_core::components::component_route;
 use rift_core::coverage::{
@@ -24,8 +27,8 @@ use rift_core::learning::learning_plan;
 use rift_core::matchup::matchup_detail;
 use rift_core::meta::LaneMeta;
 use rift_core::model::{
-    patch_of_version, ranked_gate, ChampSelectState, ChampionRef, DraftPhase, QueueInfo,
-    RankedGate, RankedMode, Recommendation, Role,
+    patch_of_version, ranked_gate, ChampSelectState, ChampionRef, DraftPhase, OffMetaCandidate,
+    QueueInfo, RankedGate, RankedMode, Recommendation, Role,
 };
 use rift_core::patchnotes::{load_patch_snapshots, patch_notes, PatchSnapshot};
 use rift_core::postgame::{
@@ -193,6 +196,10 @@ struct AppState {
     pro_status: String,
     pro_rec: Option<Recommendation>,
     pro_fetch_key: Option<(i64, Role)>,
+    /// Coachless (v0.18): candidatas WPA de la recomendación actual
+    /// y la clave ya pedida, para no repetir la petición en cada poll.
+    coachless_candidates: Vec<OffMetaCandidate>,
+    coachless_fetch_key: Option<(i64, Role)>,
     /// Fotos de Data Dragon del parche actual y el anterior (v0.15)
     /// para las notas de parche de tu pool, y nota si no se pudieron
     /// cargar.
@@ -351,6 +358,7 @@ struct RecommendationPayload {
     skill_order_label: String,
     skill_sequence_label: String,
     has_opgg_url: bool,
+    source_link_label: String,
     runes: Vec<IconPayload>,
     spells: Vec<IconPayload>,
     starter: Vec<IconPayload>,
@@ -676,7 +684,12 @@ async fn build_payload(
         winrate_label,
         skill_order_label: rec.skill_order.join("  →  "),
         skill_sequence_label: rec.skill_sequence.join(" "),
-        has_opgg_url: rec.opgg_url.is_some(),
+        has_opgg_url: rec.coachless_url.is_some() || rec.opgg_url.is_some(),
+        source_link_label: if rec.coachless_url.is_some() {
+            "Ver en Coachless".to_string()
+        } else {
+            "Ver en OP.GG".to_string()
+        },
         runes,
         spells,
         starter,
@@ -709,6 +722,7 @@ fn apply_payload(ui: &AppWindow, payload: RecommendationPayload) {
     ui.set_skill_order_label(SharedString::from(payload.skill_order_label.as_str()));
     ui.set_skill_sequence_label(SharedString::from(payload.skill_sequence_label.as_str()));
     ui.set_has_opgg_url(payload.has_opgg_url);
+    ui.set_source_link_label(SharedString::from(payload.source_link_label.as_str()));
     ui.set_rune_items(icon_items(&payload.runes));
     // Dos filas en la UI: rama principal (4) y secundaria + estadísticas.
     let split = payload.runes.len().min(4);
@@ -972,9 +986,26 @@ fn rebuild_variants(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
             guard.variant_user_chose,
             guard.enemy_lane_champion_id,
             guard.pro_rec.clone(),
+            guard.coachless_candidates.clone(),
+            guard.coachless_fetch_key,
         )
     };
-    let (bundle, dd, enemy_ids, previous_selected, user_chose, enemy_lane, pro_rec) = snapshot;
+    let (
+        mut bundle,
+        dd,
+        enemy_ids,
+        previous_selected,
+        user_chose,
+        enemy_lane,
+        pro_rec,
+        coachless_candidates,
+        coachless_fetch_key,
+    ) = snapshot;
+    // Las candidatas Coachless compiten en la Experimental junto a
+    // las de OP.GG/local, sin mezclarse: cada una lleva su fuente.
+    if coachless_fetch_key == Some((bundle.main.champion_id, bundle.main.role)) {
+        bundle.main.off_meta_candidates.extend(coachless_candidates);
+    }
     let pro_rec = pro_rec
         .filter(|rec| rec.champion_id == bundle.main.champion_id && rec.role == bundle.main.role);
     let enemy_comp = analyze_composition(&enemy_ids, |id| dd.champion_profile(id).cloned());
@@ -2681,6 +2712,80 @@ fn ensure_pro_current(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
     });
 }
 
+/// Pide en segundo plano las opciones WPA de Coachless para la
+/// recomendación actual (v0.18) y reconstruye variantes al llegar,
+/// como la Pro. Con el ajuste desactivado no se le pide nada; si
+/// Coachless falla o no hay candidata, la Experimental sale de las
+/// demás fuentes o no sale, sin inventar.
+fn ensure_coachless_current(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
+    let (champion_id, champion_key, role, dd, principal) = {
+        let mut guard = ctx.state.lock().unwrap();
+        if !should_fetch_coachless(&guard.settings) {
+            return;
+        }
+        let (Some(bundle), Some(dd)) = (guard.bundle.clone(), guard.dd.clone()) else {
+            return;
+        };
+        let key = (bundle.main.champion_id, bundle.main.role);
+        if guard.coachless_fetch_key == Some(key) {
+            return;
+        }
+        guard.coachless_fetch_key = Some(key);
+        let champion_key = dd
+            .champion(bundle.main.champion_id)
+            .map(|champion| champion.key.clone())
+            .unwrap_or_else(|| bundle.main.champion_name.clone());
+        (
+            bundle.main.champion_id,
+            champion_key,
+            bundle.main.role,
+            dd,
+            bundle.main.clone(),
+        )
+    };
+    let ctx = ctx.clone();
+    let weak = weak.clone();
+    ctx.handle.clone().spawn(async move {
+        let Ok(client) = CoachlessClient::new() else {
+            return;
+        };
+        let cache = CoachlessCache::new(ctx.paths.cache_dir.join("coachless"));
+        let Some(data) = coachless_data_cached(&client, &cache, champion_id, role).await else {
+            ctx.log
+                .log("Coachless no devolvió datos; la Experimental sigue con las demás fuentes");
+            return;
+        };
+        let candidates = data.candidates(
+            &principal,
+            &champion_key,
+            |id| dd.item_name_display(id).unwrap_or("Objeto").to_string(),
+            |id| dd.spell_name_display(id).unwrap_or("Hechizo").to_string(),
+        );
+        ctx.log.log(&format!(
+            "Coachless {}: {} candidata(s) WPA para la Experimental",
+            data.patch,
+            candidates.len()
+        ));
+        {
+            let mut guard = ctx.state.lock().unwrap();
+            // Solo si sigue siendo el campeón en pantalla y el ajuste
+            // sigue activado.
+            if guard.settings.use_coachless
+                && guard
+                    .bundle
+                    .as_ref()
+                    .map(|bundle| (bundle.main.champion_id, bundle.main.role))
+                    == Some((champion_id, role))
+            {
+                guard.coachless_candidates = candidates;
+            } else {
+                return;
+            }
+        }
+        rebuild_variants(&ctx, &weak);
+    });
+}
+
 /// Pide la recomendación para el campeón/rol activos (manual o detectado).
 fn fetch_recommendation(ctx: &AppCtx, weak: slint::Weak<AppWindow>, force: bool) {
     let (champion, role, mode, provider) = {
@@ -2741,6 +2846,8 @@ fn fetch_recommendation(ctx: &AppCtx, weak: slint::Weak<AppWindow>, force: bool)
                     guard.variant_user_chose = false;
                     guard.pro_rec = None;
                     guard.pro_fetch_key = None;
+                    guard.coachless_candidates = Vec::new();
+                    guard.coachless_fetch_key = None;
                 }
                 set_status(
                     &weak,
@@ -2753,6 +2860,7 @@ fn fetch_recommendation(ctx: &AppCtx, weak: slint::Weak<AppWindow>, force: bool)
                 refresh_draft(&ctx, &weak);
                 rebuild_variants(&ctx, &weak);
                 ensure_pro_current(&ctx, &weak);
+                ensure_coachless_current(&ctx, &weak);
             }
             Err(e) => {
                 ctx.log.log(&format!("recomendación fallida: {e}"));
@@ -2766,10 +2874,11 @@ fn fetch_recommendation(ctx: &AppCtx, weak: slint::Weak<AppWindow>, force: bool)
     });
 }
 
-/// Abre una URL conocida (OP.GG, Leaguepedia o la release en GitHub)
+/// Abre una URL conocida (OP.GG, Coachless, Leaguepedia o la release)
 /// en el navegador. Nunca una URL arbitraria de una respuesta de red.
 fn open_opgg_url(url: &str) {
     if !url.starts_with("https://op.gg/")
+        && !url.starts_with("https://coachless.gg/builds/")
         && !url.starts_with("https://lol.fandom.com/")
         && !url.starts_with("https://github.com/fmanso/rift-companion/releases/")
     {
@@ -4195,6 +4304,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ui.set_auto_apply(settings.auto_apply);
     ui.set_auto_collect(settings.auto_collect);
     ui.set_check_updates(settings.check_updates);
+    ui.set_use_coachless(settings.use_coachless);
     let font_scale_percent = settings.normalized_font_scale_percent();
     ui.set_font_scale(font_scale_percent as f32 / 100.0);
     ui.set_font_scale_label(SharedString::from(
@@ -4712,7 +4822,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 guard
                     .recommendation
                     .as_ref()
-                    .and_then(|rec| rec.opgg_url.clone())
+                    .and_then(|rec| rec.coachless_url.clone().or_else(|| rec.opgg_url.clone()))
                     .or_else(|| guard.contrast.as_ref().and_then(|rec| rec.opgg_url.clone()))
             };
             if let Some(url) = url {
@@ -5338,6 +5448,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ));
             if enabled {
                 maybe_check_for_update(&ctx, &weak);
+            }
+        });
+    }
+    {
+        let ctx = ctx.clone();
+        let weak = ui.as_weak();
+        ui.on_use_coachless_changed(move |enabled| {
+            {
+                let mut guard = ctx.state.lock().unwrap();
+                guard.settings.use_coachless = enabled;
+                if !enabled {
+                    // Desactivado: fuera candidatas y ninguna petición más.
+                    guard.coachless_candidates = Vec::new();
+                    guard.coachless_fetch_key = None;
+                }
+            }
+            ctx.save_settings();
+            ctx.log.log(&format!(
+                "Coachless para la Experimental {}",
+                if enabled { "activado" } else { "desactivado" }
+            ));
+            rebuild_variants(&ctx, &weak);
+            if enabled {
+                ensure_coachless_current(&ctx, &weak);
             }
         });
     }

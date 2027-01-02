@@ -4357,7 +4357,7 @@ dependencies = [
 
 [[package]]
 name = "rift-companion"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "arboard",
  "chrono",
@@ -4374,7 +4374,7 @@ dependencies = [
 
 [[package]]
 name = "rift-core"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "flate2",
  "keyring",

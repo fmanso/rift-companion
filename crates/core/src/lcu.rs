@@ -864,6 +864,7 @@ mod tests {
             strong_counters: vec![],
             synergies: vec![],
             opgg_url: None,
+            coachless_url: None,
             source_note: None,
             variant_label: None,
             off_meta_candidates: Vec::new(),

@@ -53,6 +53,7 @@ impl Preset {
             strong_counters: Vec::new(),
             synergies: Vec::new(),
             opgg_url: None,
+            coachless_url: None,
             source_note: None,
             variant_label: None,
             off_meta_candidates: Vec::new(),

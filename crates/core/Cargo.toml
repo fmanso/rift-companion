@@ -1,6 +1,6 @@
 [package]
 name = "rift-core"
-version = "0.17.0"
+version = "0.18.0"
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
@@ -11,7 +11,7 @@ serde.workspace = true
 serde_json.workspace = true
 reqwest.workspace = true
 thiserror.workspace = true
-tokio = { version = "1", features = ["sync", "time"] }
+tokio = { version = "1", features = ["sync", "time", "macros"] }
 # Almacén de credenciales del sistema: Credential Manager en Windows,
 # Keychain en macOS y Secret Service en Linux. La clave de Riot nunca
 # se guarda en archivos de la app.

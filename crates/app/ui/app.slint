@@ -819,6 +819,7 @@ export component AppWindow inherits Window {
     in property <bool> unsupported-mode: false;
     in property <string> unsupported-message: "";
     in property <bool> has-opgg-url: false;
+    in property <string> source-link-label: "Ver en OP.GG";
     in property <string> status-message: "";
     in property <bool> busy: false;
     in property <bool> can-apply: false;
@@ -925,6 +926,7 @@ export component AppWindow inherits Window {
     // Distribución y escritorio (v0.11).
     in property <string> update-text: "";
     in-out property <bool> check-updates: true;
+    in-out property <bool> use-coachless: true;
     in-out property <bool> minimize-to-tray: false;
     in-out property <bool> global-hotkey: true;
     // Madurez (v0.13): instalación en un clic, escala de letra y
@@ -1008,6 +1010,7 @@ export component AppWindow inherits Window {
     callback open-update-clicked();
     callback dismiss-update-clicked();
     callback check-updates-changed(bool);
+    callback use-coachless-changed(bool);
     callback minimize-to-tray-changed(bool);
     callback global-hotkey-changed(bool);
     callback install-update-clicked();
@@ -1320,7 +1323,7 @@ export component AppWindow inherits Window {
                                         SecondaryButton {
                                             width: 104px;
                                             height: 34px;
-                                            label: "Ver en OP.GG";
+                                            label: root.source-link-label;
                                             enabled: root.has-opgg-url;
                                             clicked => { root.open-opgg-clicked(); }
                                         }
@@ -2009,6 +2012,15 @@ export component AppWindow inherits Window {
                                         }
                                         Caption {
                                             text: "Como mucho una vez al día. Avisa si hay versión nueva y puedes descargarla e instalarla con un clic, verificando su origen y su digest.";
+                                        }
+                                        CheckBox {
+                                            min-width: 0px;
+                                            text: "Usar Coachless para la Experimental";
+                                            checked <=> root.use-coachless;
+                                            toggled => { root.use-coachless-changed(root.use-coachless); }
+                                        }
+                                        Caption {
+                                            text: "Opciones poco jugadas con buen WPA en Emerald+ (Coachless.gg). Desactivado, no se le pide nada.";
                                         }
                                         CheckBox {
                                             min-width: 0px;

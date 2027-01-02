@@ -236,6 +236,9 @@ pub enum RecommendationSource {
     Local,
     /// Competición profesional vía Leaguepedia (CC BY-SA).
     Pro,
+    /// Opciones por hueco ordenadas por WPA vía Coachless.gg (v0.18),
+    /// partidas Emerald+. Solo alimenta la variante Experimental.
+    Coachless,
 }
 
 impl RecommendationSource {
@@ -247,6 +250,7 @@ impl RecommendationSource {
             Self::Preset => "Preset local",
             Self::Local => "Datos: local (tu colector)",
             Self::Pro => "Datos: Leaguepedia (CC BY-SA)",
+            Self::Coachless => "Datos: Coachless.gg (WPA, Emerald+)",
         }
     }
 
@@ -314,6 +318,24 @@ pub struct OffMetaCandidate {
     /// o superarlo, no solo el winrate global del campeón.
     #[serde(default)]
     pub principal_adjusted_win_rate: Option<f64>,
+    /// WPA de la candidata (Coachless, v0.18), en puntos de
+    /// probabilidad de victoria. Si viene, la cualificación usa WPA
+    /// en vez de winrate ajustado: es la métrica de esa fuente.
+    #[serde(default)]
+    pub wpa: Option<f64>,
+    /// WPA de la opción principal comparable en el mismo hueco.
+    #[serde(default)]
+    pub principal_wpa: Option<f64>,
+    /// Objeto inicial alternativo (Coachless): sustituye el primero
+    /// de la principal y conserva pociones/centinelas.
+    #[serde(default)]
+    pub starter_item_id: Option<i64>,
+    /// Hechizos alternativos completos (Coachless), si el cambio es eso.
+    #[serde(default)]
+    pub spell_ids: Vec<i64>,
+    /// Enlace a la página de la fuente para esta candidata, si existe.
+    #[serde(default)]
+    pub source_url: Option<String>,
 }
 
 impl OffMetaCandidate {
@@ -370,6 +392,10 @@ pub struct Recommendation {
     /// URL de la página de OP.GG que trae la respuesta, si vino.
     #[serde(default)]
     pub opgg_url: Option<String>,
+    /// URL de la página del campeón en Coachless.gg (v0.18), cuando
+    /// la variante Experimental viene de su WPA.
+    #[serde(default)]
+    pub coachless_url: Option<String>,
     /// Por qué manda esta fuente (regla de tamaño de muestra), si aplica.
     #[serde(default)]
     pub source_note: Option<String>,
@@ -742,6 +768,7 @@ mod purchase_order_tests {
             strong_counters: Vec::new(),
             synergies: Vec::new(),
             opgg_url: None,
+            coachless_url: None,
             source_note: None,
             variant_label: None,
             off_meta_candidates: Vec::new(),

@@ -7,6 +7,7 @@
 
 pub mod backup;
 pub mod cache;
+pub mod coachless;
 pub mod collector;
 pub mod components;
 pub mod coverage;

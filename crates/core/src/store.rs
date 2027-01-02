@@ -269,6 +269,11 @@ impl ChampionAggregate {
                     item_id: None,
                     slot: None,
                     principal_adjusted_win_rate: None,
+                    wpa: None,
+                    principal_wpa: None,
+                    starter_item_id: None,
+                    spell_ids: Vec::new(),
+                    source_url: None,
                 });
             }
             let principal_item_quota = by_frequency.first().map(|item| item.games as f64 / total);
@@ -304,6 +309,11 @@ impl ChampionAggregate {
                     item_id: Some(candidate.value),
                     slot: None,
                     principal_adjusted_win_rate: None,
+                    wpa: None,
+                    principal_wpa: None,
+                    starter_item_id: None,
+                    spell_ids: Vec::new(),
+                    source_url: None,
                 });
             }
         }
@@ -332,6 +342,7 @@ impl ChampionAggregate {
             strong_counters,
             synergies: Vec::new(),
             opgg_url: None,
+            coachless_url: None,
             source_note: None,
             variant_label: None,
             off_meta_candidates,

@@ -555,6 +555,7 @@ pub fn build_pro_recommendation(
         strong_counters: Vec::new(),
         synergies: Vec::new(),
         opgg_url: None,
+        coachless_url: None,
         source_note: Some(note),
         variant_label: Some("Pro".to_string()),
         off_meta_candidates: Vec::new(),

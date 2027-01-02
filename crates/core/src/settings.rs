@@ -85,6 +85,11 @@ pub struct AppSettings {
     /// Vacío = ninguna; al cambiar de parche vuelven a salir.
     #[serde(default)]
     pub dismissed_patch_notes: String,
+    /// Usar Coachless.gg (WPA, Emerald+) como fuente de la variante
+    /// Experimental (v0.18). Activado por defecto; desactivado, la
+    /// app no le pide nada a Coachless.
+    #[serde(default = "default_true")]
+    pub use_coachless: bool,
 }
 
 /// Escalas de letra válidas, en porcentaje.
@@ -140,6 +145,7 @@ impl Default for AppSettings {
             global_hotkey: true,
             font_scale_percent: default_font_scale_percent(),
             dismissed_patch_notes: String::new(),
+            use_coachless: true,
         }
     }
 }
@@ -313,6 +319,7 @@ mod tests {
         assert_eq!(settings.last_update_check_unix, 0);
         assert!(!settings.minimize_to_tray);
         assert!(settings.global_hotkey);
+        assert!(settings.use_coachless);
         assert_eq!(settings.font_scale_percent, 100);
     }
 

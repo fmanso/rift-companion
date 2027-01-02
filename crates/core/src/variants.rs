@@ -21,8 +21,11 @@
 //!   Una pieza poco jugada (pick/cuota <15 % o como mucho la mitad
 //!   que la principal, y nunca ≥35 %) con muestra suficiente
 //!   (OP.GG n≥1000, tu bracket n≥50) y winrate ajustado igual o
-//!   mejor que la principal. Solo cambia la pieza que la fuente
-//!   sostiene, etiquetada; nunca es la recomendada automática.
+//!   mejor que la principal. Desde la v0.18 también compite
+//!   Coachless.gg: opción rara con WPA claramente positivo
+//!   (≥+0,5 y mejor que la principal del hueco) y n≥1000 en
+//!   Emerald+. Solo cambia la pieza que la fuente sostiene,
+//!   etiquetada; nunca es la recomendada automática.
 //!
 //! La recomendada es «Contra este equipo» cuando el draft la
 //! justifica (hay ajuste situacional con motivo); sin enemigos
@@ -121,6 +124,7 @@ pub fn adjusted_win_rate(rec: &Recommendation) -> Option<f64> {
 fn build_differs(a: &Recommendation, b: &Recommendation) -> bool {
     a.rune_ids != b.rune_ids
         || a.spell_ids != b.spell_ids
+        || a.starter_item_ids != b.starter_item_ids
         || a.purchase_sequence() != b.purchase_sequence()
         || a.situational_item_ids != b.situational_item_ids
 }
@@ -218,7 +222,23 @@ fn off_meta_min_sample(candidate: &OffMetaCandidate) -> u64 {
 /// `None` si no cambia nada aplicable (ya es lo que llevas).
 fn apply_off_meta(main: &Recommendation, candidate: &OffMetaCandidate) -> Option<Recommendation> {
     let mut rec = main.clone();
-    if candidate.rune_ids.len() == 9 {
+    if let Some(starter) = candidate.starter_item_id {
+        // Inicio alternativo (Coachless): sustituye el primer objeto
+        // inicial y conserva pociones/centinelas de la principal.
+        if rec.starter_item_ids.first() == Some(&starter) {
+            return None;
+        }
+        if let Some(first) = rec.starter_item_ids.first_mut() {
+            *first = starter;
+        } else {
+            rec.starter_item_ids = vec![starter];
+        }
+    } else if !candidate.spell_ids.is_empty() {
+        if rec.spell_ids == candidate.spell_ids {
+            return None;
+        }
+        rec.spell_ids = candidate.spell_ids.clone();
+    } else if candidate.rune_ids.len() == 9 {
         rec.rune_ids = candidate.rune_ids.clone();
         if let Some(style) = candidate.primary_style_id {
             rec.primary_style_id = style;
@@ -247,7 +267,26 @@ fn apply_off_meta(main: &Recommendation, candidate: &OffMetaCandidate) -> Option
             .retain(|id| !core.contains(id) && Some(*id) != boots);
     } else {
         let item = candidate.item_id?;
-        if rec.core_item_ids.contains(&item) {
+        if is_boots(item) {
+            // Botas alternativas (Coachless): ocupan el hueco de botas.
+            if rec.boots() == Some(item) {
+                return None;
+            }
+            rec.boots_item_id = Some(item);
+            rec.purchase_order_ids = Vec::new();
+            rec.situational_item_ids.retain(|id| *id != item);
+            rec.normalize_purchase_order();
+            if !build_differs(main, &rec) {
+                return None;
+            }
+            rec.sample_size = Some(candidate.sample_size);
+            rec.win_rate = Some(candidate.win_rate);
+            rec.source = candidate.source;
+            rec.coachless_url = candidate.source_url.clone();
+            rec.off_meta_candidates = Vec::new();
+            return Some(rec);
+        }
+        if rec.core_without_boots().contains(&item) {
             return None;
         }
         match candidate.slot {
@@ -257,11 +296,13 @@ fn apply_off_meta(main: &Recommendation, candidate: &OffMetaCandidate) -> Option
             // objeto; si llega, sustituye el de esa posición.
             Some(slot) => {
                 let index = usize::from(slot.saturating_sub(1));
-                if index < rec.core_item_ids.len() {
-                    rec.core_item_ids[index] = item;
+                let mut core = rec.core_without_boots();
+                if index < core.len() {
+                    core[index] = item;
                 } else {
-                    rec.core_item_ids.push(item);
+                    core.push(item);
                 }
+                rec.core_item_ids = core;
                 rec.purchase_order_ids = Vec::new();
             }
             // Objeto final raro de tu bracket: entra en el núcleo en
@@ -283,19 +324,46 @@ fn apply_off_meta(main: &Recommendation, candidate: &OffMetaCandidate) -> Option
     rec.sample_size = Some(candidate.sample_size);
     rec.win_rate = Some(candidate.win_rate);
     rec.source = candidate.source;
+    rec.coachless_url = candidate.source_url.clone();
     rec.off_meta_candidates = Vec::new();
     Some(rec)
 }
 
 fn off_meta_source_label(candidate: &OffMetaCandidate) -> &'static str {
-    if candidate.source.is_local() {
-        "tu bracket (colector local)"
-    } else {
-        "OP.GG"
+    match candidate.source {
+        crate::model::RecommendationSource::Local => "tu bracket (colector local)",
+        crate::model::RecommendationSource::Coachless => "Coachless.gg (WPA, Emerald+)",
+        _ => "OP.GG",
+    }
+}
+
+/// ¿La candidata rinde según la métrica de su fuente? Coachless
+/// manda por WPA (positivo claro y mejor que la principal del
+/// hueco); el resto, por winrate ajustado contra la referencia.
+fn off_meta_performs(candidate: &OffMetaCandidate, main_adjusted: Option<f64>) -> bool {
+    if let Some(wpa) = candidate.wpa {
+        return wpa >= crate::coachless::COACHLESS_MIN_WPA
+            && candidate
+                .principal_wpa
+                .map(|principal| wpa >= principal + crate::coachless::COACHLESS_MIN_WPA_EDGE)
+                .unwrap_or(true);
+    }
+    match candidate.principal_adjusted_win_rate.or(main_adjusted) {
+        Some(reference) => candidate.adjusted_win_rate() >= reference - 1e-9,
+        None => candidate.adjusted_win_rate() >= 0.5,
     }
 }
 
 fn off_meta_figures(candidate: &OffMetaCandidate) -> String {
+    if let (Some(wpa), Some(pick)) = (candidate.wpa, candidate.pick_rate) {
+        return format!(
+            "jugada en el {:.1}% · WPA {:+.2} · {:.1}% WR · n={}",
+            pick * 100.0,
+            wpa,
+            candidate.win_rate * 100.0,
+            candidate.sample_size
+        );
+    }
     match candidate.pick_rate {
         Some(pick) => format!(
             "jugada en el {:.1}% · {:.1}% WR · n={}",
@@ -439,13 +507,7 @@ pub fn build_variants(
         .filter(|candidate| {
             candidate.sample_size >= off_meta_min_sample(candidate)
                 && off_meta_is_rare(candidate)
-                // Contra la opción principal comparable si la fuente
-                // la da (mismo hueco, v0.17); si no, contra el
-                // winrate ajustado global de la principal.
-                && match candidate.principal_adjusted_win_rate.or(main_adjusted) {
-                    Some(reference) => candidate.adjusted_win_rate() >= reference - 1e-9,
-                    None => candidate.adjusted_win_rate() >= 0.5,
-                }
+                && off_meta_performs(candidate, main_adjusted)
         })
         .filter_map(|candidate| apply_off_meta(main, candidate).map(|rec| (candidate, rec)))
         .collect();
@@ -460,7 +522,7 @@ pub fn build_variants(
     let missing_off_meta_note = if qualified_off_meta.is_empty() {
         Some(
             "Sin variante Experimental: sin off-meta con muestra suficiente \
-             (poco jugada y rindiendo en OP.GG o en tu bracket)."
+             (poco jugada y rindiendo en OP.GG, en Coachless o en tu bracket)."
                 .to_string(),
         )
     } else {
@@ -478,8 +540,8 @@ pub fn build_variants(
             };
             rec.source_note = Some(format!(
                 "Off-meta de {}: {} ({}). Criterio: poco jugada \
-                 (<15% o mitad que la principal) y winrate ajustado \
-                 igual o mejor que la principal.{mixed}",
+                 (<15% o mitad que la principal) y rindiendo según su \
+                 fuente (winrate ajustado o WPA de Coachless).{mixed}",
                 off_meta_source_label(candidate),
                 candidate.detail,
                 off_meta_figures(candidate)
@@ -494,7 +556,7 @@ pub fn build_variants(
             // no se mezcla en esta build.
             if let Some((other, _)) = rest
                 .iter()
-                .find(|(other, _)| other.source.is_local() != candidate.source.is_local())
+                .find(|(other, _)| other.source != candidate.source)
             {
                 when_es.push_str(&format!(
                     " También hay candidata de {} ({}, {}), no elegida por menor muestra.",
@@ -651,6 +713,7 @@ mod tests {
             strong_counters: vec![],
             synergies: vec![],
             opgg_url: None,
+            coachless_url: None,
             source_note: None,
             variant_label: None,
             off_meta_candidates: Vec::new(),
@@ -875,6 +938,11 @@ mod tests {
             item_id: None,
             slot: None,
             principal_adjusted_win_rate: None,
+            wpa: None,
+            principal_wpa: None,
+            starter_item_id: None,
+            spell_ids: Vec::new(),
+            source_url: None,
         }
     }
 
@@ -990,6 +1058,11 @@ mod tests {
             item_id: Some(3065),
             slot: None,
             principal_adjusted_win_rate: None,
+            wpa: None,
+            principal_wpa: None,
+            starter_item_id: None,
+            spell_ids: Vec::new(),
+            source_url: None,
         }];
         let set = build(&bundle(main), &TeamComposition::default());
         let exp = set.get(VariantId::Experimental).expect("variante EXP");
@@ -1018,6 +1091,11 @@ mod tests {
             item_id: Some(3089),
             slot: Some(4),
             principal_adjusted_win_rate: Some(0.55),
+            wpa: None,
+            principal_wpa: None,
+            starter_item_id: None,
+            spell_ids: Vec::new(),
+            source_url: None,
         }];
         let set = build(&bundle(main.clone()), &TeamComposition::default());
         let exp = set
@@ -1034,6 +1112,55 @@ mod tests {
         // Si no iguala a la principal de su hueco, no entra aunque
         // supere el winrate global.
         main.off_meta_candidates[0].principal_adjusted_win_rate = Some(0.62);
+        let set = build(&bundle(main), &TeamComposition::default());
+        assert!(set.get(VariantId::Experimental).is_none());
+    }
+
+    #[test]
+    fn experimental_from_coachless_wpa_competes_by_sample() {
+        // Coachless (v0.18): segundo objeto raro con WPA +1,62 frente
+        // a +0,15 de la principal del hueco, n=1416. Gana a la
+        // candidata OP.GG de menor muestra y la menciona sin mezclar.
+        let mut main = rec(RecommendationSource::Opgg, 0.51, 100_000);
+        main.off_meta_candidates = vec![
+            off_meta_candidate(RecommendationSource::Opgg, 0.07, 1200, 0.53),
+            OffMetaCandidate {
+                source: RecommendationSource::Coachless,
+                detail: "Objeto 2510 como segundo objeto poco jugado".into(),
+                pick_rate: Some(0.0124),
+                principal_pick_rate: Some(0.3941),
+                sample_size: 1416,
+                win_rate: 0.5619,
+                primary_style_id: None,
+                sub_style_id: None,
+                rune_ids: Vec::new(),
+                core_item_ids: Vec::new(),
+                item_id: Some(2510),
+                slot: Some(2),
+                principal_adjusted_win_rate: None,
+                wpa: Some(1.616),
+                principal_wpa: Some(0.153),
+                starter_item_id: None,
+                spell_ids: Vec::new(),
+                source_url: Some("https://coachless.gg/builds/warwick?role=jungle".into()),
+            },
+        ];
+        let set = build(&bundle(main.clone()), &TeamComposition::default());
+        let exp = set.get(VariantId::Experimental).expect("variante EXP");
+        assert!(!exp.recommended);
+        assert_eq!(exp.recommendation.core_item_ids, vec![6631, 2510, 6333]);
+        assert_eq!(exp.recommendation.source, RecommendationSource::Coachless);
+        assert!(exp.when_es.contains("Coachless"), "{}", exp.when_es);
+        assert!(exp.when_es.contains("WPA +1.62"), "{}", exp.when_es);
+        assert!(exp.when_es.contains("OP.GG"), "{}", exp.when_es);
+        assert_eq!(
+            exp.recommendation.coachless_url.as_deref(),
+            Some("https://coachless.gg/builds/warwick?role=jungle")
+        );
+        // WPA que no supera a la principal del hueco: fuera, aunque
+        // el winrate observado sea alto.
+        main.off_meta_candidates[1].principal_wpa = Some(1.5);
+        main.off_meta_candidates.remove(0);
         let set = build(&bundle(main), &TeamComposition::default());
         assert!(set.get(VariantId::Experimental).is_none());
     }

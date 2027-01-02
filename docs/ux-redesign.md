@@ -175,6 +175,7 @@ La build es una secuencia de compra, no una lista de objetos finales:
 | Tooltips de build (v0.15, rediseño v0.17) | Tarjeta opaca ≤340px anclada junto al icono, alto según contenido, recortada a los bordes; icono, pastilla de coste/enfriamiento, estadísticas y descripción completa; ocultado con retardo anti-parpadeo |
 | Experimental off-meta (v0.16) | Variante del selector solo si una pieza rara rinde con muestra (OP.GG n≥1000 / bracket n≥50, pick <15 % o mitad que la principal); nunca recomendada; sin candidata, nota en «Fuente y contraste» |
 | Huecos OP.GG + Challenger (v0.17) | Alternativas de 4.º/5.º objeto como candidatas Experimental (también en manual); variante Challenger si difiere y n≥100, nunca recomendada, página «… CH» |
+| Coachless WPA (v0.18) | Candidatas Experimental por hueco con WPA ≥+0,5 y mejor que la principal del hueco, n≥1000 Emerald+, caché 24 h, atribución y enlace «Ver en Coachless»; ajuste en Preferencias activado por defecto; petición en segundo plano tras la recomendación |
 | Responsive (v0.17) | <1120px el raíl pasa debajo de la build en el mismo scroll; cabecera sin solapes; nombres de build en es_ES con respaldo en inglés |
 | Enlace OP.GG | Cabecera de Partida |
 | Acerca de / atribuciones | Ajustes + diálogo |

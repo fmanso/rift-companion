@@ -883,6 +883,11 @@ fn extract_known_shape(payload: &Value, dd: &DataDragon, found: &mut Found) {
                     item_id: None,
                     slot: None,
                     principal_adjusted_win_rate: None,
+                    wpa: None,
+                    principal_wpa: None,
+                    starter_item_id: None,
+                    spell_ids: Vec::new(),
+                    source_url: None,
                 });
             }
         }
@@ -943,6 +948,11 @@ fn extract_known_shape(payload: &Value, dd: &DataDragon, found: &mut Found) {
                     item_id: None,
                     slot: None,
                     principal_adjusted_win_rate: None,
+                    wpa: None,
+                    principal_wpa: None,
+                    starter_item_id: None,
+                    spell_ids: Vec::new(),
+                    source_url: None,
                 });
             }
         }
@@ -1021,6 +1031,11 @@ fn extract_known_shape(payload: &Value, dd: &DataDragon, found: &mut Found) {
                 item_id: Some(item),
                 slot,
                 principal_adjusted_win_rate: principal_adjusted,
+                wpa: None,
+                principal_wpa: None,
+                starter_item_id: None,
+                spell_ids: Vec::new(),
+                source_url: None,
             });
         }
     }
@@ -1259,6 +1274,7 @@ pub fn map_opgg_recommendation(
         strong_counters: found.strong_counters,
         synergies: found.synergies,
         opgg_url: None,
+        coachless_url: None,
         source_note: None,
         variant_label: None,
         off_meta_candidates: found.off_meta_candidates,

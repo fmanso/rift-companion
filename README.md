@@ -98,7 +98,22 @@ fuentes— vive plegado a un clic. Diseño y decisiones en
   de cuarto/quinto objeto de OP.GG (listas por hueco con
   pick/win/muestra), comparadas contra la opción principal de su
   mismo hueco: la Experimental puede salir en el selector manual,
-  sin colector ni draft.
+  sin colector ni draft. Desde la v0.18 compite también
+  [Coachless.gg](https://coachless.gg): opciones por hueco (inicio,
+  1.º/2.º/3.º/4.º+ objeto, botas y hechizos) ordenadas por WPA
+  —Win Probability Added, cuánto sube la probabilidad de victoria
+  frente a lo esperado antes de comprar, corrigiendo el sesgo de
+  comprar cuando ya vas ganando— desde partidas Emerald+. Candidata
+  si es rara con el mismo criterio, n≥1000, WPA ≥+0,5 y mejor que
+  la opción principal de su hueco; la nota lleva WPA, cuota y
+  muestra, la atribución «Datos: Coachless.gg (WPA, Emerald+)» y el
+  botón de enlace pasa a «Ver en Coachless». Se pide en segundo
+  plano tras la recomendación, con caché de 24 h por campeón+rol y
+  sin cuentas ni cookies; las funciones Pro de Coachless (matchup,
+  multiparche, skill order) no se tocan. Ajuste «Usar Coachless
+  para la Experimental» en Preferencias, activado por defecto:
+  desactivado, no se le pide nada. Si su API no oficial falla o
+  cambia, la Experimental sigue saliendo de OP.GG o de tu bracket.
 - **Challenger (v0.17)**: una variante más con la build que OP.GG
   agrega solo de Challenger (parámetro `tier`), con caché separada
   por tier y el mismo TTL que la principal. Solo si difiere de la
