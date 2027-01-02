@@ -939,6 +939,7 @@ export component AppWindow inherits Window {
     in property <[VariantItem]> variant-items;
     in property <string> variant-note: "";
     in property <string> missing-winrate-note: "";
+    in property <string> missing-off-meta-note: "";
 
     in property <[string]> champion-names;
     in property <[string]> role-names;
@@ -1445,6 +1446,7 @@ export component AppWindow inherits Window {
                                             expanded <=> root.show-source-detail;
                                             Muted { text: root.source-note; }
                                             if root.missing-winrate-note != "": Caption { text: root.missing-winrate-note; }
+                                            if root.missing-off-meta-note != "": Caption { text: root.missing-off-meta-note; }
                                             if root.has-contrast: Body { text: root.contrast-text; }
                                             if root.has-contrast: SecondaryButton {
                                                 label: root.contrast-button-label;

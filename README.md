@@ -64,7 +64,7 @@ fuentes— vive plegado a un clic. Diseño y decisiones en
   enemigas) es una heurística desde Data Dragon y tablas explícitas, y
   se etiqueta como tal.
 - **Variantes de build (v0.8)**: en Partida, selector compacto sobre la
-  build con hasta cuatro opciones, cada una con fuente, winrate/muestra
+  build con hasta cinco opciones, cada una con fuente, winrate/muestra
   cuando existen, una línea de cuándo elegirla y qué cambia respecto a
   la principal. **Principal**: la que manda según la regla de fuente.
   **Contra este equipo**: la adaptación situacional (botas según daño
@@ -81,6 +81,20 @@ fuentes— vive plegado a un clic. Diseño y decisiones en
   variante en el nombre («RC · Warwick JG VS», «… · Contra este
   equipo»). El contraste de fuentes sigue en su plegable, salvo cuando
   el contraste local es en sí la variante Mayor winrate.
+- **Experimental off-meta (v0.16)**: una variante más en el selector,
+  descubierta desde los datos: una pieza poco jugada —página de runas,
+  primer objeto/set de núcleo de OP.GG si su respuesta trae
+  alternativas con play/win/pick_rate, o página/objeto final poco
+  frecuente en tu bracket desde el colector— que rinde igual o mejor
+  que la principal en winrate ajustado (shrinkage). Criterio: pick o
+  cuota <15 % (o como mucho la mitad que la principal, nunca ≥35 %) y
+  muestra suficiente (OP.GG n≥1000, tu bracket n≥50). Solo cambia la
+  pieza que la fuente sostiene, con fuente, pick, winrate y muestra en
+  la nota; si ambas fuentes dan candidata manda la de mayor muestra y
+  la otra se menciona sin mezclarse. Nunca es la recomendada ni la
+  elige el auto-aplicar; la página se nombra «RC · Warwick JG EXP».
+  Sin candidata, el plegable de fuente lo dice: sin off-meta con
+  muestra suficiente.
 - **Meta y pro (v0.9)**: en Progreso, tarjeta **Meta** con la tier list
   de OP.GG por carril (tier, ranking, winrate y pickrate; tu pool
   destacada con ★), con caché de 24 h y selector de rol. Al cambiar de

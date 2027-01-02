@@ -1019,6 +1019,7 @@ fn rebuild_variants(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
     }
     let variant_note = note_parts.join(" — ");
     let missing_note = set.missing_winrate_note.clone().unwrap_or_default();
+    let missing_off_meta_note = set.missing_off_meta_note.clone().unwrap_or_default();
     {
         let mut guard = ctx.state.lock().unwrap();
         guard.variants = Some(set);
@@ -1036,6 +1037,7 @@ fn rebuild_variants(ctx: &AppCtx, weak: &slint::Weak<AppWindow>) {
             ui.set_variant_items(ModelRc::new(VecModel::from(items)));
             ui.set_variant_note(SharedString::from(variant_note.as_str()));
             ui.set_missing_winrate_note(SharedString::from(missing_note.as_str()));
+            ui.set_missing_off_meta_note(SharedString::from(missing_off_meta_note.as_str()));
             if !ui.get_unsupported_mode() {
                 apply_payload(&ui, payload);
             }

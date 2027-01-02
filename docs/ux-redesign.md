@@ -173,6 +173,7 @@ La build es una secuencia de compra, no una lista de objetos finales:
 | Plan de la semana (v0.15) | Tarjeta en Progreso: hechos con cifra y una recomendación; sin muestra dice qué falta |
 | Notas de parche de tu pool (v0.15) | Tarjeta descartable en Progreso, solo al cambiar de parche |
 | Tooltips de build (v0.15) | Tarjeta flotante abajo al pasar el ratón o tocar objeto/runa/hechizo; lejos de Aplicar |
+| Experimental off-meta (v0.16) | Variante del selector solo si una pieza rara rinde con muestra (OP.GG n≥1000 / bracket n≥50, pick <15 % o mitad que la principal); nunca recomendada; sin candidata, nota en «Fuente y contraste» |
 | Enlace OP.GG | Cabecera de Partida |
 | Acerca de / atribuciones | Ajustes + diálogo |
 

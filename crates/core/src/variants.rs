@@ -14,6 +14,12 @@
 //!   OP.GG no se construye: su payload trae la build principal y
 //!   opciones por hueco, no variantes completas con winrate, y no se
 //!   inventan estadísticas. Sin datos, no aparece y se dice por qué.
+//! - **Experimental** (v0.16): off-meta descubierto desde los datos.
+//!   Una pieza poco jugada (pick/cuota <15 % o como mucho la mitad
+//!   que la principal, y nunca ≥35 %) con muestra suficiente
+//!   (OP.GG n≥1000, tu bracket n≥50) y winrate ajustado igual o
+//!   mejor que la principal. Solo cambia la pieza que la fuente
+//!   sostiene, etiquetada; nunca es la recomendada automática.
 //!
 //! La recomendada es «Contra este equipo» cuando el draft la
 //! justifica (hay ajuste situacional con motivo); sin enemigos
@@ -21,7 +27,7 @@
 
 use crate::datadragon::ChampionProfile;
 use crate::draft::{situational_plan, TeamComposition};
-use crate::model::{RankedMode, Recommendation, Role};
+use crate::model::{is_boots, OffMetaCandidate, RankedMode, Recommendation, Role};
 use crate::provider::RecommendationBundle;
 use crate::store::WINRATE_VARIANT_MIN_SAMPLE;
 
@@ -30,6 +36,7 @@ pub enum VariantId {
     Principal,
     VersusTeam,
     BestWinRate,
+    Experimental,
     Pro,
 }
 
@@ -39,6 +46,7 @@ impl VariantId {
             Self::Principal => "Principal",
             Self::VersusTeam => "Contra este equipo",
             Self::BestWinRate => "Mayor winrate",
+            Self::Experimental => "Experimental",
             Self::Pro => "Pro",
         }
     }
@@ -50,6 +58,7 @@ impl VariantId {
             Self::Principal => None,
             Self::VersusTeam => Some("Contra este equipo"),
             Self::BestWinRate => Some("Mayor winrate"),
+            Self::Experimental => Some("Experimental"),
             Self::Pro => Some("Pro"),
         }
     }
@@ -76,6 +85,9 @@ pub struct VariantSet {
     /// Por qué no hay variante «Mayor winrate», para un sitio
     /// secundario de la UI. `None` si la variante existe.
     pub missing_winrate_note: Option<String>,
+    /// Por qué no hay variante «Experimental», para el plegable de
+    /// fuente. `None` si la variante existe.
+    pub missing_off_meta_note: Option<String>,
 }
 
 impl VariantSet {
@@ -160,6 +172,116 @@ pub fn describe_changes(
         }
     }
     changes
+}
+
+/// Umbrales de la variante Experimental (v0.16), documentados:
+/// rara = pick/cuota <15 % o ≤ mitad que la principal comparable,
+/// con techo del 35 % para no llamar off-meta a lo habitual;
+/// muestra OP.GG n≥1000 (sus poblaciones son enormes) y local n≥50
+/// (la misma vara que «Mayor winrate»).
+pub const OFF_META_MAX_PICK_RATE: f64 = 0.35;
+pub const OFF_META_RARE_PICK_RATE: f64 = 0.15;
+pub const OFF_META_OPGG_MIN_SAMPLE: u64 = 1000;
+pub const OFF_META_LOCAL_MIN_SAMPLE: u64 = 50;
+
+fn off_meta_is_rare(candidate: &OffMetaCandidate) -> bool {
+    let Some(pick) = candidate.pick_rate else {
+        return false;
+    };
+    pick < OFF_META_MAX_PICK_RATE
+        && (pick < OFF_META_RARE_PICK_RATE
+            || candidate
+                .principal_pick_rate
+                .map(|principal| pick <= principal / 2.0)
+                .unwrap_or(false))
+}
+
+fn off_meta_min_sample(candidate: &OffMetaCandidate) -> u64 {
+    if candidate.source.is_local() {
+        OFF_META_LOCAL_MIN_SAMPLE
+    } else {
+        OFF_META_OPGG_MIN_SAMPLE
+    }
+}
+
+/// Aplica el cambio que la candidata sostiene sobre la principal.
+/// `None` si no cambia nada aplicable (ya es lo que llevas).
+fn apply_off_meta(main: &Recommendation, candidate: &OffMetaCandidate) -> Option<Recommendation> {
+    let mut rec = main.clone();
+    if candidate.rune_ids.len() == 9 {
+        rec.rune_ids = candidate.rune_ids.clone();
+        if let Some(style) = candidate.primary_style_id {
+            rec.primary_style_id = style;
+        }
+        if let Some(style) = candidate.sub_style_id {
+            rec.sub_style_id = style;
+        }
+    } else if candidate.core_item_ids.len() == 1 {
+        // Primer objeto alternativo: sustituye el primero del núcleo
+        // y conserva el resto de la principal.
+        let item = candidate.core_item_ids[0];
+        if is_boots(item) {
+            rec.boots_item_id = Some(item);
+        } else if let Some(first) = rec.core_item_ids.first_mut() {
+            *first = item;
+        } else {
+            rec.core_item_ids = vec![item];
+        }
+        rec.situational_item_ids.retain(|id| *id != item);
+    } else if !candidate.core_item_ids.is_empty() {
+        rec.core_item_ids = candidate.core_item_ids.clone();
+        rec.purchase_order_ids = Vec::new();
+        let core = rec.core_without_boots();
+        let boots = rec.boots();
+        rec.situational_item_ids
+            .retain(|id| !core.contains(id) && Some(*id) != boots);
+    } else {
+        let item = candidate.item_id?;
+        // Objeto final raro de tu bracket: entra en el núcleo en
+        // lugar del último objeto principal.
+        if rec.core_item_ids.contains(&item) {
+            return None;
+        }
+        if let Some(last) = rec.core_item_ids.last_mut() {
+            *last = item;
+        } else {
+            rec.core_item_ids = vec![item];
+        }
+        rec.situational_item_ids.retain(|id| *id != item);
+    }
+    rec.normalize_purchase_order();
+    if !build_differs(main, &rec) {
+        return None;
+    }
+    rec.sample_size = Some(candidate.sample_size);
+    rec.win_rate = Some(candidate.win_rate);
+    rec.source = candidate.source;
+    rec.off_meta_candidates = Vec::new();
+    Some(rec)
+}
+
+fn off_meta_source_label(candidate: &OffMetaCandidate) -> &'static str {
+    if candidate.source.is_local() {
+        "tu bracket (colector local)"
+    } else {
+        "OP.GG"
+    }
+}
+
+fn off_meta_figures(candidate: &OffMetaCandidate) -> String {
+    match candidate.pick_rate {
+        Some(pick) => format!(
+            "jugada en el {:.1}% · {:.1}% WR · n={}",
+            pick * 100.0,
+            candidate.win_rate * 100.0,
+            candidate.sample_size
+        ),
+        None => format!(
+            "{:.1}% WR · n={}",
+            candidate.win_rate * 100.0,
+            candidate.sample_size
+        ),
+    }
 }
 
 /// Construye las variantes desde el bundle y el draft visible.
@@ -275,6 +397,96 @@ pub fn build_variants(
         ),
     };
 
+    // Experimental (v0.16): off-meta desde los datos. Candidatas de
+    // la principal y del contraste (cada una etiquetada con su
+    // fuente); cualifica la rara con muestra y winrate ajustado
+    // igual o mejor que la principal. Si OP.GG y tu bracket dan
+    // candidata, manda la de mayor muestra y la otra se menciona.
+    // Nunca recomendada: es para probar, no para el auto-aplicar.
+    let mut off_meta_candidates: Vec<&OffMetaCandidate> = main.off_meta_candidates.iter().collect();
+    if let Some(contrast) = &bundle.contrast {
+        off_meta_candidates.extend(contrast.off_meta_candidates.iter());
+    }
+    let mut qualified_off_meta: Vec<(&OffMetaCandidate, Recommendation)> = off_meta_candidates
+        .into_iter()
+        .filter(|candidate| {
+            candidate.sample_size >= off_meta_min_sample(candidate)
+                && off_meta_is_rare(candidate)
+                && match main_adjusted {
+                    Some(main_rate) => candidate.adjusted_win_rate() >= main_rate - 1e-9,
+                    None => candidate.adjusted_win_rate() >= 0.5,
+                }
+        })
+        .filter_map(|candidate| apply_off_meta(main, candidate).map(|rec| (candidate, rec)))
+        .collect();
+    // Mayor muestra primero; desempate por winrate ajustado.
+    qualified_off_meta.sort_by(|a, b| {
+        b.0.sample_size.cmp(&a.0.sample_size).then_with(|| {
+            b.0.adjusted_win_rate()
+                .partial_cmp(&a.0.adjusted_win_rate())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+    });
+    let missing_off_meta_note = if qualified_off_meta.is_empty() {
+        Some(
+            "Sin variante Experimental: sin off-meta con muestra suficiente \
+             (poco jugada y rindiendo en OP.GG o en tu bracket)."
+                .to_string(),
+        )
+    } else {
+        let (candidate, mut rec) = qualified_off_meta.remove(0);
+        let rest = &qualified_off_meta;
+        {
+            rec.variant_label = VariantId::Experimental.label().map(str::to_string);
+            let mixed = if candidate.source != main.source {
+                format!(
+                    " El cambio viene de {}; el resto es la principal.",
+                    off_meta_source_label(candidate)
+                )
+            } else {
+                String::new()
+            };
+            rec.source_note = Some(format!(
+                "Off-meta de {}: {} ({}). Criterio: poco jugada \
+                 (<15% o mitad que la principal) y winrate ajustado \
+                 igual o mejor que la principal.{mixed}",
+                off_meta_source_label(candidate),
+                candidate.detail,
+                off_meta_figures(candidate)
+            ));
+            let mut when_es = format!(
+                "Para probar: {} de {}, {}.",
+                candidate.detail,
+                off_meta_source_label(candidate),
+                off_meta_figures(candidate)
+            );
+            // La otra fuente también tenía candidata: se menciona,
+            // no se mezcla en esta build.
+            if let Some((other, _)) = rest
+                .iter()
+                .find(|(other, _)| other.source.is_local() != candidate.source.is_local())
+            {
+                when_es.push_str(&format!(
+                    " También hay candidata de {} ({}, {}), no elegida por menor muestra.",
+                    off_meta_source_label(other),
+                    other.detail,
+                    off_meta_figures(other)
+                ));
+            }
+            let changes = describe_changes(main, &rec, &item_name_of);
+            variants.push(BuildVariant {
+                id: VariantId::Experimental,
+                title: VariantId::Experimental.title_es(),
+                when_es,
+                recommended: false,
+                recommend_reason: None,
+                changes,
+                recommendation: rec,
+            });
+            None
+        }
+    };
+
     // Pro: solo si Leaguepedia dio una build completa y reciente
     // (la cualificación vive en leaguepedia::build_pro_recommendation)
     // y difiere de la principal. Nunca es la recomendada automática:
@@ -299,6 +511,7 @@ pub fn build_variants(
     VariantSet {
         variants,
         missing_winrate_note,
+        missing_off_meta_note,
     }
 }
 
@@ -374,6 +587,7 @@ mod tests {
             opgg_url: None,
             source_note: None,
             variant_label: None,
+            off_meta_candidates: Vec::new(),
             fetched_at_unix: 0,
         }
     }
@@ -572,6 +786,144 @@ mod tests {
             |_| true,
         );
         assert!(set.get(VariantId::Pro).is_none());
+    }
+
+    fn off_meta_candidate(
+        source: RecommendationSource,
+        pick: f64,
+        sample: u64,
+        win_rate: f64,
+    ) -> OffMetaCandidate {
+        OffMetaCandidate {
+            source,
+            detail: "página de runas poco jugada en OP.GG".into(),
+            pick_rate: Some(pick),
+            principal_pick_rate: Some(0.5),
+            sample_size: sample,
+            win_rate,
+            primary_style_id: Some(8000),
+            sub_style_id: Some(8200),
+            rune_ids: vec![8010, 9111, 9104, 8299, 8232, 8234, 5005, 5008, 5001],
+            core_item_ids: Vec::new(),
+            item_id: None,
+        }
+    }
+
+    #[test]
+    fn experimental_rare_and_performing_enters_never_recommended() {
+        let mut main = rec(RecommendationSource::Opgg, 0.51, 100_000);
+        main.off_meta_candidates = vec![off_meta_candidate(
+            RecommendationSource::Opgg,
+            0.07,
+            1500,
+            0.53,
+        )];
+        let set = build(&bundle(main), &TeamComposition::default());
+        let exp = set.get(VariantId::Experimental).expect("variante EXP");
+        assert!(!exp.recommended);
+        assert_eq!(set.recommended().id, VariantId::Principal);
+        assert_eq!(
+            exp.recommendation.variant_label.as_deref(),
+            Some("Experimental")
+        );
+        assert_eq!(exp.recommendation.rune_ids[0], 8010);
+        assert_eq!(exp.recommendation.sample_size, Some(1500));
+        assert!(exp.when_es.contains("7.0%"), "{}", exp.when_es);
+        assert!(exp.when_es.contains("n=1500"), "{}", exp.when_es);
+        assert!(set.missing_off_meta_note.is_none());
+        // El auto-aplicar jamás la elige: aplica la principal.
+        assert_eq!(
+            auto_apply_variant(&set, None, None),
+            Some(VariantId::Principal)
+        );
+    }
+
+    #[test]
+    fn experimental_absent_without_rare_performing_sample() {
+        // Rara pero no rinde.
+        let mut main = rec(RecommendationSource::Opgg, 0.51, 100_000);
+        main.off_meta_candidates = vec![off_meta_candidate(
+            RecommendationSource::Opgg,
+            0.07,
+            1500,
+            0.48,
+        )];
+        let set = build(&bundle(main.clone()), &TeamComposition::default());
+        assert!(set.get(VariantId::Experimental).is_none());
+        assert!(set
+            .missing_off_meta_note
+            .as_deref()
+            .unwrap()
+            .contains("sin off-meta con muestra suficiente"));
+
+        // Rinde pero muestra OP.GG insuficiente.
+        main.off_meta_candidates = vec![off_meta_candidate(
+            RecommendationSource::Opgg,
+            0.07,
+            999,
+            0.56,
+        )];
+        assert!(build(&bundle(main.clone()), &TeamComposition::default())
+            .get(VariantId::Experimental)
+            .is_none());
+
+        // Rinde pero no es rara (pick alto, más de la mitad que la principal).
+        main.off_meta_candidates = vec![off_meta_candidate(
+            RecommendationSource::Opgg,
+            0.40,
+            5000,
+            0.56,
+        )];
+        assert!(build(&bundle(main), &TeamComposition::default())
+            .get(VariantId::Experimental)
+            .is_none());
+    }
+
+    #[test]
+    fn experimental_bigger_sample_wins_and_other_source_is_mentioned() {
+        // OP.GG y tu bracket dan candidata: manda la de mayor muestra
+        // (OP.GG) y la local se menciona sin mezclarse en la build.
+        let mut main = rec(RecommendationSource::Opgg, 0.51, 100_000);
+        main.off_meta_candidates = vec![off_meta_candidate(
+            RecommendationSource::Opgg,
+            0.07,
+            1500,
+            0.53,
+        )];
+        let mut contrast = rec(RecommendationSource::Local, 0.52, 800);
+        let mut local_candidate = off_meta_candidate(RecommendationSource::Local, 0.08, 80, 0.56);
+        local_candidate.detail = "página de runas poco frecuente en tu bracket".into();
+        local_candidate.rune_ids[0] = 8005;
+        contrast.off_meta_candidates = vec![local_candidate];
+        let mut bundle = bundle(main);
+        bundle.contrast = Some(contrast);
+        let set = build(&bundle, &TeamComposition::default());
+        let exp = set.get(VariantId::Experimental).expect("variante EXP");
+        assert_eq!(exp.recommendation.rune_ids[0], 8010);
+        assert!(exp.when_es.contains("tu bracket"), "{}", exp.when_es);
+        assert!(exp.when_es.contains("menor muestra"), "{}", exp.when_es);
+    }
+
+    #[test]
+    fn experimental_local_item_replaces_last_core() {
+        let mut main = rec(RecommendationSource::Local, 0.51, 800);
+        main.off_meta_candidates = vec![OffMetaCandidate {
+            source: RecommendationSource::Local,
+            detail: "objeto final poco frecuente en tu bracket".into(),
+            pick_rate: Some(0.06),
+            principal_pick_rate: Some(0.9),
+            sample_size: 60,
+            win_rate: 0.57,
+            primary_style_id: None,
+            sub_style_id: None,
+            rune_ids: Vec::new(),
+            core_item_ids: Vec::new(),
+            item_id: Some(3065),
+        }];
+        let set = build(&bundle(main), &TeamComposition::default());
+        let exp = set.get(VariantId::Experimental).expect("variante EXP");
+        assert_eq!(exp.recommendation.core_item_ids, vec![6631, 3153, 3065]);
+        assert!(exp.when_es.contains("tu bracket"), "{}", exp.when_es);
     }
 
     #[test]

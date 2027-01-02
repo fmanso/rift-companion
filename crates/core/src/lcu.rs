@@ -34,6 +34,7 @@ fn variant_suffix(rec: &Recommendation) -> &'static str {
     match rec.variant_label.as_deref() {
         Some(label) if label.starts_with("Contra") => " VS",
         Some(label) if label.starts_with("Mayor") => " WR",
+        Some(label) if label.starts_with("Experimental") => " EXP",
         Some(label) if label.starts_with("Pro") => " PRO",
         Some(_) => " *",
         None => "",
@@ -864,6 +865,7 @@ mod tests {
             opgg_url: None,
             source_note: None,
             variant_label: None,
+            off_meta_candidates: Vec::new(),
             fetched_at_unix: 0,
         }
     }
@@ -1059,6 +1061,13 @@ mod tests {
         );
         rec.variant_label = Some("Mayor winrate".into());
         assert_eq!(rune_page_name(&rec), "RC · Warwick JG WR");
+        rec.variant_label = Some("Experimental".into());
+        assert_eq!(rune_page_name(&rec), "RC · Warwick JG EXP");
+        assert_eq!(
+            item_set_title(&rec),
+            "Rift Companion · Warwick Jungla · OP.GG · Experimental"
+        );
+        rec.variant_label = Some("Mayor winrate".into());
         rec.champion_name = "Nunu y Willump".into();
         rec.role = Role::Support;
         let name = rune_page_name(&rec);

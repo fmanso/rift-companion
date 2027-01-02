@@ -2,8 +2,8 @@ use crate::datadragon::{DataDragon, DEFAULT_SHARDS};
 use crate::error::{CoreError, CoreResult};
 use crate::meta::{parse_lane_meta, LaneMeta};
 use crate::model::{
-    normalize_name, now_unix, patch_of_version, ChampionRef, CounterEntry, RankedMode,
-    Recommendation, RecommendationSource, Role, SynergyEntry,
+    normalize_name, now_unix, patch_of_version, ChampionRef, CounterEntry, OffMetaCandidate,
+    RankedMode, Recommendation, RecommendationSource, Role, SynergyEntry,
 };
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -521,6 +521,7 @@ struct Found {
     synergies: Vec<SynergyEntry>,
     primary_style: Option<i64>,
     sub_style: Option<i64>,
+    off_meta_candidates: Vec<OffMetaCandidate>,
     win_rate: Option<(usize, f64)>,
     sample_size: Option<(usize, u64)>,
     patch: Option<String>,
@@ -721,6 +722,54 @@ fn ids_of(value: Option<&Value>) -> Vec<i64> {
         .unwrap_or_default()
 }
 
+/// Entradas de un campo de OP.GG que puede venir como objeto único
+/// (la forma real observada: solo la opción principal) o como lista
+/// de opciones con play/win/pick_rate (alternativas aprovechables
+/// para la variante Experimental, v0.16).
+fn opgg_entries(value: Option<&Value>) -> Vec<&Value> {
+    match value {
+        Some(Value::Array(items)) => items.iter().filter(|item| item.is_object()).collect(),
+        Some(object @ Value::Object(_)) => vec![object],
+        _ => Vec::new(),
+    }
+}
+
+fn opgg_pick_rate(entry: &Value) -> Option<f64> {
+    let rate = entry.get("pick_rate")?.as_f64()?;
+    let rate = if rate > 1.0 { rate / 100.0 } else { rate };
+    (0.0..=1.0).contains(&rate).then_some(rate)
+}
+
+fn opgg_play(entry: &Value) -> u64 {
+    entry.get("play").and_then(Value::as_u64).unwrap_or(0)
+}
+
+/// Winrate de una entrada: `win`/`play` si `win` es conteo de
+/// victorias; si no, el `win_rate` que traiga.
+fn opgg_entry_win_rate(entry: &Value) -> Option<f64> {
+    let play = opgg_play(entry);
+    if let Some(win) = entry.get("win").and_then(Value::as_u64) {
+        if play > 0 && win <= play {
+            return Some(win as f64 / play as f64);
+        }
+    }
+    let rate = entry.get("win_rate")?.as_f64()?;
+    let rate = if rate > 1.0 { rate / 100.0 } else { rate };
+    (0.0..=1.0).contains(&rate).then_some(rate)
+}
+
+/// La entrada principal de una lista: mayor pick_rate, desempate por
+/// partidas. Con objeto único, esa misma.
+fn opgg_principal<'a>(entries: &[&'a Value]) -> Option<&'a Value> {
+    entries.iter().copied().max_by(|a, b| {
+        opgg_pick_rate(a)
+            .unwrap_or(0.0)
+            .partial_cmp(&opgg_pick_rate(b).unwrap_or(0.0))
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| opgg_play(a).cmp(&opgg_play(b)))
+    })
+}
+
 /// Extracción de la forma real conocida de la respuesta de OP.GG
 /// (`data.runes.primary_rune_ids`, `data.core_items.ids`, etc.).
 /// Tiene prioridad sobre el mapeador tolerante genérico.
@@ -729,15 +778,27 @@ fn extract_known_shape(payload: &Value, dd: &DataDragon, found: &mut Found) {
         return;
     };
 
-    if let Some(runes) = data.get("runes") {
-        let mut seq = ids_of(runes.get("primary_rune_ids"));
-        seq.extend(ids_of(runes.get("secondary_rune_ids")));
-        seq.extend(ids_of(runes.get("stat_mod_ids")));
-        if seq.len() >= 6
+    // Runas: objeto único (forma real observada) o lista de páginas
+    // con play/win/pick_rate. La principal manda; el resto quedan
+    // como candidatas off-meta (v0.16) con sus cifras, sin filtrar
+    // aquí: la cualificación (rareza, muestra, rendimiento) es de
+    // `variants`.
+    let rune_entries = opgg_entries(data.get("runes"));
+    let rune_page_of = |entry: &Value| -> Vec<i64> {
+        let mut seq = ids_of(entry.get("primary_rune_ids"));
+        seq.extend(ids_of(entry.get("secondary_rune_ids")));
+        seq.extend(ids_of(entry.get("stat_mod_ids")));
+        seq
+    };
+    let valid_page = |seq: &[i64]| {
+        seq.len() >= 6
             && seq
                 .iter()
                 .all(|id| dd.is_rune(*id) || (5000..5010).contains(id))
-        {
+    };
+    if let Some(runes) = opgg_principal(&rune_entries) {
+        let seq = rune_page_of(runes);
+        if valid_page(&seq) {
             found.rune_sequences.insert(0, seq);
         }
         if let Some(id) = runes.get("primary_page_id").and_then(Value::as_i64) {
@@ -746,24 +807,92 @@ fn extract_known_shape(payload: &Value, dd: &DataDragon, found: &mut Found) {
         if let Some(id) = runes.get("secondary_page_id").and_then(Value::as_i64) {
             found.sub_style = Some(id);
         }
+        let principal_pick = opgg_pick_rate(runes);
+        for entry in &rune_entries {
+            if std::ptr::eq(*entry, runes) {
+                continue;
+            }
+            let seq = rune_page_of(entry);
+            let (Some(win_rate), play) = (opgg_entry_win_rate(entry), opgg_play(entry)) else {
+                continue;
+            };
+            if seq.len() == 9 && valid_page(&seq) && play > 0 {
+                found.off_meta_candidates.push(OffMetaCandidate {
+                    source: RecommendationSource::Opgg,
+                    detail: "página de runas poco jugada en OP.GG".to_string(),
+                    pick_rate: opgg_pick_rate(entry),
+                    principal_pick_rate: principal_pick,
+                    sample_size: play,
+                    win_rate,
+                    primary_style_id: entry.get("primary_page_id").and_then(Value::as_i64),
+                    sub_style_id: entry.get("secondary_page_id").and_then(Value::as_i64),
+                    rune_ids: seq,
+                    core_item_ids: Vec::new(),
+                    item_id: None,
+                });
+            }
+        }
     }
 
-    let spells = ids_of(data.get("summoner_spells").and_then(|v| v.get("ids")));
+    let spells = ids_of(
+        opgg_principal(&opgg_entries(data.get("summoner_spells")))
+            .and_then(|entry| entry.get("ids")),
+    );
     if spells.len() >= 2 {
         found.spell_sequences.insert(0, spells);
     }
 
-    let starter = ids_of(data.get("starter_items").and_then(|v| v.get("ids")));
+    let starter = ids_of(
+        opgg_principal(&opgg_entries(data.get("starter_items"))).and_then(|entry| entry.get("ids")),
+    );
     if !starter.is_empty() {
         found.starter_items = starter;
     }
     // Núcleo en el orden de OP.GG y botas aparte: su sitio en la
     // secuencia de compra es tras el primer objeto, no al final.
-    let core = ids_of(data.get("core_items").and_then(|v| v.get("ids")));
-    if !core.is_empty() {
-        found.core_items = core;
+    // Si core_items trae varias entradas, las no principales son
+    // candidatas off-meta (set de núcleo o primer objeto raro).
+    let core_entries = opgg_entries(data.get("core_items"));
+    if let Some(principal_core) = opgg_principal(&core_entries) {
+        let core = ids_of(principal_core.get("ids"));
+        if !core.is_empty() {
+            found.core_items = core.clone();
+        }
+        let principal_pick = opgg_pick_rate(principal_core);
+        for entry in &core_entries {
+            if std::ptr::eq(*entry, principal_core) {
+                continue;
+            }
+            let ids: Vec<i64> = ids_of(entry.get("ids"))
+                .into_iter()
+                .filter(|id| dd.is_item(*id))
+                .collect();
+            let (Some(win_rate), play) = (opgg_entry_win_rate(entry), opgg_play(entry)) else {
+                continue;
+            };
+            if !ids.is_empty() && ids != core && play > 0 {
+                found.off_meta_candidates.push(OffMetaCandidate {
+                    source: RecommendationSource::Opgg,
+                    detail: if ids.len() == 1 {
+                        "primer objeto poco jugado en OP.GG".to_string()
+                    } else {
+                        "set de núcleo poco jugado en OP.GG".to_string()
+                    },
+                    pick_rate: opgg_pick_rate(entry),
+                    principal_pick_rate: principal_pick,
+                    sample_size: play,
+                    win_rate,
+                    primary_style_id: None,
+                    sub_style_id: None,
+                    rune_ids: Vec::new(),
+                    core_item_ids: ids,
+                    item_id: None,
+                });
+            }
+        }
     }
-    let boots = ids_of(data.get("boots").and_then(|v| v.get("ids")));
+    let boots =
+        ids_of(opgg_principal(&opgg_entries(data.get("boots"))).and_then(|entry| entry.get("ids")));
     if !boots.is_empty() {
         found.boots_items = boots;
     }
@@ -1022,6 +1151,7 @@ pub fn map_opgg_recommendation(
         opgg_url: None,
         source_note: None,
         variant_label: None,
+        off_meta_candidates: found.off_meta_candidates,
         fetched_at_unix: now_unix(),
     };
     rec.normalize_purchase_order();
@@ -1184,6 +1314,61 @@ mod tests {
         assert_eq!(rec.synergies.len(), 2);
         assert!((rec.synergies[0].win_rate - 0.58).abs() < 0.001);
         assert!(rec.synergies.iter().all(|e| e.play >= 100));
+        // Forma real con objeto único: no hay alternativas que conservar.
+        assert!(rec.off_meta_candidates.is_empty());
+    }
+
+    #[test]
+    fn keeps_opgg_alternatives_as_off_meta_candidates() {
+        // Si runes/core_items vienen como lista con play/win/pick_rate,
+        // la principal es la de mayor pick y el resto se conserva como
+        // candidatas off-meta con sus cifras (v0.16).
+        let dd = dd_fixture();
+        let champion = ChampionRef {
+            id: 103,
+            key: "Ahri".into(),
+            name: "Ahri".into(),
+        };
+        let payload = json!({
+            "data": {
+                "summary": {"average_stats": {"play": 50000, "win_rate": 0.51}},
+                "runes": [
+                    {"primary_page_id": 8200, "secondary_page_id": 8300,
+                     "primary_rune_ids": [8214, 8226, 8210, 8237],
+                     "secondary_rune_ids": [8347, 8304],
+                     "stat_mod_ids": [5005, 5008, 5001],
+                     "play": 25000, "win": 12750, "pick_rate": 0.5},
+                    {"primary_page_id": 8200, "secondary_page_id": 8300,
+                     "primary_rune_ids": [8226, 8214, 8210, 8237],
+                     "secondary_rune_ids": [8304, 8347],
+                     "stat_mod_ids": [5008, 5005, 5001],
+                     "play": 1500, "win": 795, "pick_rate": 0.07}
+                ],
+                "core_items": [
+                    {"ids": [6655], "play": 20000, "win": 10200, "pick_rate": 0.4},
+                    {"ids": [3089], "play": 2000, "win": 1060, "pick_rate": 0.08}
+                ],
+                "boots": {"ids": [3020], "play": 30000, "win": 15300, "pick_rate": 0.6},
+                "starter_items": {"ids": [1056], "play": 40000, "win": 20400, "pick_rate": 0.8},
+                "summoner_spells": {"ids": [4, 12], "play": 45000, "win": 22950, "pick_rate": 0.9}
+            }
+        });
+        let rec = map_opgg_recommendation(&payload, &champion, Role::Mid, &dd).unwrap();
+        // Principal: la de mayor pick_rate en cada campo.
+        assert_eq!(rec.rune_ids[0], 8214);
+        assert_eq!(rec.core_item_ids, vec![6655]);
+        // Alternativas conservadas con pick/win/muestra.
+        assert_eq!(rec.off_meta_candidates.len(), 2);
+        let page = &rec.off_meta_candidates[0];
+        assert_eq!(page.rune_ids[0], 8226);
+        assert_eq!(page.sample_size, 1500);
+        assert!((page.win_rate - 0.53).abs() < 0.001);
+        assert_eq!(page.pick_rate, Some(0.07));
+        assert_eq!(page.principal_pick_rate, Some(0.5));
+        let core = &rec.off_meta_candidates[1];
+        assert_eq!(core.core_item_ids, vec![3089]);
+        assert_eq!(core.sample_size, 2000);
+        assert_eq!(core.pick_rate, Some(0.08));
     }
 
     #[test]

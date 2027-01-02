@@ -55,6 +55,7 @@ impl Preset {
             opgg_url: None,
             source_note: None,
             variant_label: None,
+            off_meta_candidates: Vec::new(),
             fetched_at_unix: now_unix(),
         };
         rec.normalize_purchase_order();

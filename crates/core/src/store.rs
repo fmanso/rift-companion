@@ -13,7 +13,8 @@
 
 use crate::error::{CoreError, CoreResult};
 use crate::model::{
-    is_boots, now_unix, CounterEntry, RankedMode, Recommendation, RecommendationSource, Role,
+    is_boots, now_unix, CounterEntry, OffMetaCandidate, RankedMode, Recommendation,
+    RecommendationSource, Role,
 };
 use crate::postgame::{BracketStats, PostGameAnalysis};
 use crate::riot::{MatchDetail, MatchTimeline};
@@ -231,6 +232,78 @@ impl ChampionAggregate {
             .map(|m| to_entry(m))
             .collect();
 
+        // Candidatas off-meta de tu bracket (v0.16): páginas de runas
+        // y objetos finales poco frecuentes con muestra mínima. Aquí
+        // solo se recogen con su cuota; rareza/rendimiento frente a
+        // la principal los juzga `variants`.
+        let mut off_meta_candidates: Vec<OffMetaCandidate> = Vec::new();
+        if self.games > 0 {
+            let total = self.games as f64;
+            let mut pages: Vec<&CountedOption<RunePage>> = self
+                .rune_pages
+                .iter()
+                .filter(|candidate| {
+                    candidate.games >= OFF_META_LOCAL_MIN_SAMPLE
+                        && candidate.value.rune_ids.len() == 9
+                        && candidate.value.rune_ids != page.value.rune_ids
+                        && (candidate.games as f64 / total) < 0.35
+                })
+                .collect();
+            pages.sort_by(|a, b| {
+                b.adjusted_win_rate()
+                    .partial_cmp(&a.adjusted_win_rate())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            for candidate in pages.into_iter().take(3) {
+                off_meta_candidates.push(OffMetaCandidate {
+                    source: RecommendationSource::Local,
+                    detail: "página de runas poco frecuente en tu bracket".to_string(),
+                    pick_rate: Some(candidate.games as f64 / total),
+                    principal_pick_rate: Some(page.games as f64 / total),
+                    sample_size: candidate.games,
+                    win_rate: candidate.win_rate(),
+                    primary_style_id: Some(candidate.value.primary_style_id),
+                    sub_style_id: Some(candidate.value.sub_style_id),
+                    rune_ids: candidate.value.rune_ids.clone(),
+                    core_item_ids: Vec::new(),
+                    item_id: None,
+                });
+            }
+            let principal_item_quota = by_frequency.first().map(|item| item.games as f64 / total);
+            let mut items: Vec<&CountedOption<i64>> = self
+                .final_items
+                .iter()
+                .filter(|candidate| {
+                    candidate.games >= OFF_META_LOCAL_MIN_SAMPLE
+                        && !is_boots(candidate.value)
+                        && !core.contains(&candidate.value)
+                        && Some(candidate.value) != boots
+                        && !starter.contains(&candidate.value)
+                        && (candidate.games as f64 / total) < 0.35
+                })
+                .collect();
+            items.sort_by(|a, b| {
+                b.adjusted_win_rate()
+                    .partial_cmp(&a.adjusted_win_rate())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            for candidate in items.into_iter().take(3) {
+                off_meta_candidates.push(OffMetaCandidate {
+                    source: RecommendationSource::Local,
+                    detail: "objeto final poco frecuente en tu bracket".to_string(),
+                    pick_rate: Some(candidate.games as f64 / total),
+                    principal_pick_rate: principal_item_quota,
+                    sample_size: candidate.games,
+                    win_rate: candidate.win_rate(),
+                    primary_style_id: None,
+                    sub_style_id: None,
+                    rune_ids: Vec::new(),
+                    core_item_ids: Vec::new(),
+                    item_id: Some(candidate.value),
+                });
+            }
+        }
+
         let mut rec = Recommendation {
             champion_id,
             champion_name: champion_name.to_string(),
@@ -257,6 +330,7 @@ impl ChampionAggregate {
             opgg_url: None,
             source_note: None,
             variant_label: None,
+            off_meta_candidates,
             fetched_at_unix: now_unix(),
         };
         rec.normalize_purchase_order();
@@ -316,6 +390,10 @@ impl ChampionAggregate {
 /// Muestra mínima de una página de runas local para ofrecerse como
 /// variante «Mayor winrate»: por debajo, el winrate es ruido.
 pub const WINRATE_VARIANT_MIN_SAMPLE: u64 = 50;
+
+/// Muestra mínima local para recoger una candidata off-meta (v0.16):
+/// la misma vara que «Mayor winrate», el winrate por debajo es ruido.
+pub const OFF_META_LOCAL_MIN_SAMPLE: u64 = 50;
 
 /// Prioridad Q/W/E desde la secuencia más común: orden por cuántas veces
 /// se sube cada habilidad en los primeros 9 niveles (sin la definitiva).
@@ -1843,6 +1921,99 @@ mod tests {
             wins: 3,
         };
         assert!(popular.score() > rare.score());
+    }
+
+    #[test]
+    fn local_off_meta_candidates_carry_quota_and_sample() {
+        // Agregado sintético de tu bracket: página habitual, página
+        // rara con muestra (80/1000) y objeto final raro (60/1000).
+        let page = |keystone: i64| RunePage {
+            primary_style_id: 8000,
+            sub_style_id: 8200,
+            rune_ids: vec![keystone, 9111, 9104, 8299, 8232, 8234, 5005, 5008, 5001],
+        };
+        let aggregate = ChampionAggregate {
+            games: 1000,
+            wins: 510,
+            rune_pages: vec![
+                CountedOption {
+                    value: page(8008),
+                    games: 600,
+                    wins: 306,
+                },
+                CountedOption {
+                    value: page(8010),
+                    games: 80,
+                    wins: 44,
+                },
+                // Rara pero sin muestra mínima: no se recoge.
+                CountedOption {
+                    value: page(8005),
+                    games: 20,
+                    wins: 14,
+                },
+            ],
+            spell_pairs: vec![CountedOption {
+                value: [4, 11],
+                games: 1000,
+                wins: 510,
+            }],
+            final_items: vec![
+                CountedOption {
+                    value: 3111,
+                    games: 900,
+                    wins: 459,
+                },
+                CountedOption {
+                    value: 6631,
+                    games: 800,
+                    wins: 408,
+                },
+                CountedOption {
+                    value: 3153,
+                    games: 700,
+                    wins: 357,
+                },
+                CountedOption {
+                    value: 6333,
+                    games: 600,
+                    wins: 306,
+                },
+                CountedOption {
+                    value: 3065,
+                    games: 60,
+                    wins: 34,
+                },
+            ],
+            first_purchases: vec![CountedOption {
+                value: 1102,
+                games: 1000,
+                wins: 510,
+            }],
+            ..Default::default()
+        };
+        let rec = aggregate
+            .to_recommendation(
+                19,
+                "Warwick",
+                Role::Jungle,
+                RankedMode::SoloDuo,
+                "16.24",
+                |id| format!("Campeón {id}"),
+            )
+            .unwrap();
+        assert_eq!(rec.rune_ids[0], 8008);
+        assert_eq!(rec.off_meta_candidates.len(), 2);
+        let rare_page = &rec.off_meta_candidates[0];
+        assert_eq!(rare_page.rune_ids[0], 8010);
+        assert_eq!(rare_page.sample_size, 80);
+        assert_eq!(rare_page.pick_rate, Some(0.08));
+        assert_eq!(rare_page.principal_pick_rate, Some(0.6));
+        // Winrate ajustado con shrinkage: por encima del 51% principal.
+        assert!(rare_page.adjusted_win_rate() > 0.51);
+        let rare_item = &rec.off_meta_candidates[1];
+        assert_eq!(rare_item.item_id, Some(3065));
+        assert_eq!(rare_item.pick_rate, Some(0.06));
     }
 
     #[test]

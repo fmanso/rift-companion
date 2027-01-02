@@ -273,6 +273,46 @@ pub struct SynergyEntry {
     pub win_rate: f64,
 }
 
+/// Candidata off-meta (v0.16) que una fuente sostiene con datos:
+/// una página de runas, un set de núcleo o un objeto poco jugados
+/// pero con rendimiento. No es una build completa: es el cambio que
+/// la fuente respalda; la variante «Experimental» lo aplica sobre la
+/// principal etiquetando qué pieza viene de qué fuente.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OffMetaCandidate {
+    pub source: RecommendationSource,
+    /// Qué es, en una frase corta («página de runas poco jugada»).
+    pub detail: String,
+    /// Cuota de uso 0..1 (pick_rate de OP.GG o cuota en tu bracket).
+    pub pick_rate: Option<f64>,
+    /// Cuota de la opción principal comparable, si la fuente la da.
+    #[serde(default)]
+    pub principal_pick_rate: Option<f64>,
+    pub sample_size: u64,
+    pub win_rate: f64,
+    /// Página de runas alternativa completa (9 IDs), si el cambio es eso.
+    #[serde(default)]
+    pub primary_style_id: Option<i64>,
+    #[serde(default)]
+    pub sub_style_id: Option<i64>,
+    #[serde(default)]
+    pub rune_ids: Vec<i64>,
+    /// Set de núcleo alternativo (1 ID = primer objeto alternativo).
+    #[serde(default)]
+    pub core_item_ids: Vec<i64>,
+    /// Objeto final alternativo suelto (colector local).
+    #[serde(default)]
+    pub item_id: Option<i64>,
+}
+
+impl OffMetaCandidate {
+    /// Winrate ajustado (shrinkage, prior de 50), como el resto de
+    /// comparaciones de variantes.
+    pub fn adjusted_win_rate(&self) -> f64 {
+        (self.win_rate * self.sample_size as f64 + 25.0) / (self.sample_size as f64 + 50.0)
+    }
+}
+
 /// Recomendación normalizada, independiente de la fuente que la produjo.
 /// Es el contrato que permitirá añadir el colector con la API de Riot
 /// sin tocar la interfaz ni la integración con el cliente.
@@ -327,6 +367,11 @@ pub struct Recommendation {
     /// página/item set aplicados. `None` = principal.
     #[serde(default)]
     pub variant_label: Option<String>,
+    /// Candidatas off-meta que esta fuente trae (v0.16): alternativas
+    /// poco jugadas con su muestra. Viajan con la recomendación y su
+    /// caché; la cualificación final la decide `variants`.
+    #[serde(default)]
+    pub off_meta_candidates: Vec<OffMetaCandidate>,
     pub fetched_at_unix: u64,
 }
 
@@ -688,6 +733,7 @@ mod purchase_order_tests {
             opgg_url: None,
             source_note: None,
             variant_label: None,
+            off_meta_candidates: Vec::new(),
             fetched_at_unix: 0,
         }
     }

@@ -557,6 +557,7 @@ pub fn build_pro_recommendation(
         opgg_url: None,
         source_note: Some(note),
         variant_label: Some("Pro".to_string()),
+        off_meta_candidates: Vec::new(),
         fetched_at_unix: now,
     };
     rec.normalize_purchase_order();
